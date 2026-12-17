@@ -6,6 +6,18 @@
 
 HoT Pixel G 是《苦痛殿堂》（Halls of Torment）的非官方画面增强 Mod。它保留原来的像素风格，让火焰、技能和场景灯照亮附近的角色与地面，让障碍物投下阴影，并为地面和墙面加入间接光。部分角色动作和技能特效使用了补帧动画。
 
+## 截图
+
+游戏内 2560×1440 实机画面：
+
+![奥术、火焰、冰霜与闪电光效交织的战场](screenshots/01-hero-arcane-fire-storm.jpg)
+
+| | |
+|:--:|:--:|
+| ![火焰照亮石像与地面，障碍物投下长影](screenshots/02-firelight-shadow.jpg)<br>火焰照亮石像并投下长影 | ![全局光照下的角色与地面](screenshots/03-global-illumination.jpg)<br>Radiance Cascades 全局光照 |
+| ![绿色光照亮怪物群](screenshots/04-greenlight-crowd.jpg)<br>绿色光源下的怪群与长影 | ![冰霜光球把地面染成青色](screenshots/05-ice-orbs.jpg)<br>冰霜光球照亮地面 |
+| ![闪电照亮战场](screenshots/06-lightning-storm.jpg)<br>闪电照亮战场 | ![篝火与反弹光](screenshots/07-fire-bounce.jpg)<br>篝火光与地面反弹光 |
+
 ## 安装与使用
 
 1. 先在 Windows 上安装 Steam 版《苦痛殿堂》本体。
@@ -24,6 +36,8 @@ HoT Pixel G 是《苦痛殿堂》（Halls of Torment）的非官方画面增强 
 ## English
 
 An unofficial Windows graphics mod for **Halls of Torment**. It adds dynamic lighting, shadows, indirect light and smoother animation for selected characters and effects. A compatible Steam installation is required.
+
+The screenshots above are in-game captures of the lighting, shadows and skill light effects.
 
 Download **HoT-Pixel-G.zip** from Releases, extract it to a separate folder and run **Start-Mod.cmd**. Press **F7** in game to cycle lighting modes. Launch the game normally through Steam to play without the mod.
 
