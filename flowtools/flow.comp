@@ -1,0 +1,108 @@
+#version 430
+// Dense GLSL adaptation of the bounded transport and confinement in
+// threejs-fire-pro, MIT Daniel Greenheck. See firepro/LICENSE.
+layout(local_size_x=4,local_size_y=4,local_size_z=4) in;
+layout(binding=0) uniform sampler3D A;
+layout(binding=1) uniform sampler3D B;
+layout(binding=2) uniform sampler3D C;
+layout(binding=3) uniform sampler3D noiseTex;
+layout(binding=0,rgba16f) writeonly uniform image3D dst;
+uniform int kind;
+uniform float t,blend;
+const float N=80.;
+#define get(T,P) textureLod(T,(P),0.)
+void main(){
+ ivec3 id=ivec3(gl_GlobalInvocationID);
+ vec3 x=(vec3(id)+.5)/N;
+ vec3 X=vec3(1,0,0)/N,Y=X.yxz,Z=X.zyx;
+ vec4 a=texelFetch(A,id,0),outv=vec4(0);
+ vec3 p=x*2.-1.;
+ float r=length(p);
+ #if PASS==0
+ vec3 mid=x-.5*a.xyz/N;
+ outv=get(A,x-get(A,mid).xyz/N);
+ #elif PASS==1
+ vec3 dx=get(A,x+X).xyz-get(A,x-X).xyz;
+ vec3 dy=get(A,x+Y).xyz-get(A,x-Y).xyz;
+ vec3 dz=get(A,x+Z).xyz-get(A,x-Z).xyz;
+ vec3 c=.5*vec3(dy.z-dz.y,dz.x-dx.z,dx.y-dy.x);
+ outv=vec4(c,length(c));
+ #elif PASS==2
+ vec4 pred=get(B,x);
+ vec4 rev=get(B,x+get(A,x+.5*a.xyz/N).xyz/N);
+ vec4 corrected=pred+.5*(a-rev);
+ ivec3 base=ivec3(floor(vec3(id)-get(A,x-.5*a.xyz/N).xyz));
+ vec4 lo=vec4(1e3),hi=-lo;
+ for(int j=0;j<8;j++){
+ vec4 m=texelFetch(A,clamp(base+ivec3(j&1,(j>>1)&1,(j>>2)&1),ivec3(0),ivec3(N-1)),0);
+ lo=min(lo,m);hi=max(hi,m);}
+ outv=mix(corrected,pred,not(equal(clamp(corrected,lo,hi),corrected)));
+ vec3 eta=vec3(get(C,x+X).w-get(C,x-X).w,get(C,x+Y).w-get(C,x-Y).w,get(C,x+Z).w-get(C,x-Z).w);
+ outv.xyz=outv.xyz*.973+.16*cross(eta/(length(eta)+.0001),get(C,x).xyz);
+
+ vec3 q=p+vec3(.2*sin(t),.15*cos(t),.22*sin(2.*t));
+ vec3 n=get(noiseTex,(q*4.8+vec3(25.+kind*4.))/64.).rgb-.5;
+ vec3 target=vec3(0);float source=0.;
+ if(kind==0){
+  target=vec3(-.45*p.x,-1.86,-.55*p.z);
+  for(int i=-3;i<=3;i++){
+   float x=float(i)*.226;
+   vec3 d=p-vec3(x,.65-.33*x*x,.11*sin(x*9.+t))+.12*n;
+   source+=exp(-42.*dot(d,d))*(.81+.37*sin(3.*t+10.*x));
+  }
+ }else if(kind==1){
+  target=vec3(2.25,.66*p.y,.57*p.z);
+  vec3 d=p-vec3(-.62,.09*sin(2.*t),.06*cos(t))+.16*n;
+  source=1.25*exp(-10.*dot(d,d));
+ }else if(kind==3){
+  target=vec3(-.78*p.x,1.48,-.63*p.z);
+  for(int i=-2;i<=2;i++){
+   vec3 d=p-vec3(.255*i,-.59+.08*cos(t+i),.16*sin(t+2.*i))+.14*n;
+   source+=exp(-36.*dot(d,d))*(.72+.31*cos(i*3.+2.*t));
+  }
+ }else if(kind==4){
+  float u=t/6.283185;
+  float radius=.17+.5*(1.-exp(-u*8.));
+  vec3 v=p-vec3(0.,u*.43-.18,0.);
+  target=normalize(v+.001)*3.3*exp(-u*4.)+vec3(0.,1.1,0.);
+  float ring=length(v+.22*n)-radius;
+  source=exp(-ring*ring*41.)*exp(-u*6.)*1.65;
+ }else if(kind==5){
+  target=vec3(-1.18*p.x,2.85,-.8*p.z);
+  vec3 d=p-vec3(.14*sin(2.*t),-.61,0.)+.22*n;
+  d.x*=.46;source=1.25*exp(-21.*dot(d,d));
+ }else if(kind==6){
+  target=vec3(-1.3*p.x,1.79,-.86*p.z);
+  vec3 d=p-vec3(.08*sin(t),-.56,.04*cos(t))+.13*n;
+  d.x*=.74;source=1.48*exp(-24.*dot(d,d));
+ }else{
+  target=vec3(-.66*p.x,1.62,-.46*p.z);
+  vec3 d=p-vec3(.07*sin(t),-.68,.05*cos(t))+.15*n;
+  d.x*=.48;source=1.14*exp(-23.*dot(d,d));
+ }
+ target+=2.1*n+.69*vec3(sin(9.*p.y+2.*t),cos(9.*p.z-t),sin(9.*p.x+t));
+ outv.xyz+=.15*(target-outv.xyz);
+ outv.w=min(1.6,outv.w*(kind==0?.942:(kind==4?.975:.957))+source*.34);
+ outv*=1.-smoothstep(.86,1.,max(abs(p.x),max(abs(p.y),abs(p.z))));
+ #elif PASS==3
+ outv.x=.5*(get(A,x+X).x-get(A,x-X).x+get(A,x+Y).y-get(A,x-Y).y+get(A,x+Z).z-get(A,x-Z).z);
+ #elif PASS==4
+ outv.x=(get(A,x+X).x+get(A,x-X).x+get(A,x+Y).x+get(A,x-Y).x+get(A,x+Z).x+get(A,x-Z).x-get(B,x).x)/6.;
+ #elif PASS==5
+ outv=a;outv.xyz-=.5*vec3(get(B,x+X).x-get(B,x-X).x,get(B,x+Y).x-get(B,x-Y).x,get(B,x+Z).x-get(B,x-Z).x);
+ #elif PASS==6
+ float value=mix(a.w,get(B,x).w,blend);
+ outv=vec4(value,0,0,0);
+ #elif PASS==7
+ vec3 dir=normalize(vec3(-.62,.83,.35));
+ float shadow=0.,core=0.,light=0.;
+ for(int i=1;i<=24;i++){
+ float d=float(i)/N*1.6;
+ shadow+=get(A,x+d*dir).x;
+ core+=get(A,x-d*normalize(p+.0001)).x*max(0.,1.-d*2.);
+ light+=get(A,x-d*dir).x;
+ }
+ outv=vec4(a.x,exp(-shadow*.39),exp(-core*.33),exp(-light*.29));
+ #endif
+ imageStore(dst,id,outv);
+}

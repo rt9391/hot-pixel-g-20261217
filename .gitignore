@@ -1,0 +1,24 @@
+# Python caches / local logs
+__pycache__/
+*.pyc
+*.log
+
+# Generated review pages & screenshots (distributed outside git)
+/*.html
+/*.png
+/*.webp
+
+# Baked runtime assets (shipped in the GitHub Release zip, regenerate with Bake*.py)
+/runtime/actor_strides/
+/runtime/baked/
+/runtime/pixel_assets/
+/runtime/pbr_masks/
+/runtime/flow/
+/runtime/scenery_normals/
+
+# flowtools image inputs / diagnostics (keep scripts + LICENSE only)
+/flowtools/*.png
+/flowtools/*.webp
+
+# Local verification artifacts
+/diagnostics/
