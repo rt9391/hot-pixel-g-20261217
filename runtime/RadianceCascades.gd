@@ -307,7 +307,7 @@ func stage(world_rect: Rect2, emitters: Array[Dictionary], solids: Array[Diction
 			continue
 		var center: Vector2 = item.center
 		var dimensions: Vector2 = item.size
-		var angle: float = caster.node.global_rotation
+		var angle: float = item.rotation if item.has("rotation") else caster.node.global_rotation
 		if caster.radiance_opacity < 1.0:
 			var footprint := dimensions * (1.65 / cell)
 			_stamp(_character_batch, character_blocker_count, (center - origin) / cell, footprint * 1.30, angle,

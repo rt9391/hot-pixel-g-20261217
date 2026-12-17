@@ -16,6 +16,8 @@ const WEAPON_WAVE := "res://FX/wave/wave_effect_ability.tscn"
 
 class Effect:
 	var node: Node2D
+	var id := 0
+	var slot := -1
 	var original: Material
 	var material: ShaderMaterial
 	var seed: float
@@ -34,8 +36,10 @@ class Effect:
 	var second := false
 	var paired := false
 	var cached_parameters := {}
+	var emitter := {}
 
 var _materials: Dictionary = {}
+var _effects: Array = []
 var _shader: Shader
 var _active := false
 
@@ -174,7 +178,7 @@ func track(item: CanvasItem, texture: Texture2D, frame_shader_for := Callable(),
 		var same_node := is_instance_valid(existing.node) and existing.node == item
 		if same_node and (item.material == existing.material or item.material == existing.original):
 			return true
-		_materials.erase(id)
+		_forget(existing)
 	var anchor: Node = item
 	var scene := ""
 	while anchor != null:
@@ -191,6 +195,7 @@ func track(item: CanvasItem, texture: Texture2D, frame_shader_for := Callable(),
 		return false
 	var effect := Effect.new()
 	effect.node = item as Node2D
+	effect.id = id
 	effect.original = item.material
 	effect.material = ShaderMaterial.new()
 	effect.kernel = profile.id
@@ -254,6 +259,8 @@ func track(item: CanvasItem, texture: Texture2D, frame_shader_for := Callable(),
 				effect.native_parameters[field] = value
 				material.set_shader_parameter(field, value)
 	_materials[id] = effect
+	effect.slot = _effects.size()
+	_effects.append(effect)
 	if _active:
 		item.material = material
 		_stage(effect)
@@ -291,7 +298,7 @@ func _shared_shader() -> Shader:
 
 func set_active(enabled: bool) -> void:
 	_active = enabled
-	for effect: Effect in _materials.values():
+	for effect: Effect in _effects:
 		if not is_instance_valid(effect.node):
 			continue
 		if enabled:
@@ -302,10 +309,26 @@ func set_active(enabled: bool) -> void:
 
 
 func clear() -> void:
-	for effect: Effect in _materials.values():
+	for effect: Effect in _effects:
 		if is_instance_valid(effect.node) and effect.node.material == effect.material:
 			effect.node.material = effect.original
+		effect.slot = -1
 	_materials.clear()
+	_effects.clear()
+
+
+func _forget(effect: Effect) -> void:
+	if _materials.get(effect.id) == effect:
+		_materials.erase(effect.id)
+	var slot := effect.slot
+	if slot >= 0 and slot < _effects.size() and _effects[slot] == effect:
+		var last := _effects.size() - 1
+		if slot != last:
+			var moved: Effect = _effects[last]
+			_effects[slot] = moved
+			moved.slot = slot
+		_effects.pop_back()
+	effect.slot = -1
 
 
 func _set_cached_parameter(material: ShaderMaterial, cache: Dictionary, name: StringName, value: Variant) -> void:
@@ -326,6 +349,28 @@ static func _is_aura_sprite(node: Node) -> bool:
 	if sprite.texture != null and sprite.texture.resource_path == "res://FX/rays/ray_aura.png":
 		return true
 	return String(sprite.name).to_lower().begins_with("aurarays_")
+
+
+static func _aura_second_layer(item: Sprite2D) -> Sprite2D:
+	var parent := item.get_parent()
+	if parent == null:
+		return null
+	var layers := 0
+	for child in parent.get_children():
+		if child is Sprite2D and _is_aura_sprite(child):
+			if layers == 1:
+				return child
+			layers += 1
+	return null
+
+
+static func _aura_layer_alpha(item: CanvasItem) -> float:
+	var alpha := item.self_modulate.a
+	var node: CanvasItem = item
+	while node != null:
+		alpha *= node.modulate.a
+		node = node.get_parent_item()
+	return alpha
 
 
 static func _aura_layers(item: Sprite2D) -> Vector2i:
@@ -352,28 +397,43 @@ func untrack(id: int) -> void:
 		var effect: Effect = _materials[id]
 		if is_instance_valid(effect.node) and effect.node.material == effect.material:
 			effect.node.material = effect.original
-		_materials.erase(id)
+		_forget(effect)
 
 
 func stage(time: float, effect_owner: Node = null) -> Dictionary:
 	var emitters := {}
-	if _active:
-		RenderingServer.global_shader_parameter_set(&"hot_procedural_clock", time)
-		for effect: Effect in _materials.values():
-			var item := effect.node
-			if not is_instance_valid(item) or (effect_owner != null and item != effect_owner and not effect_owner.is_ancestor_of(item)):
-				continue
-			if item.is_visible_in_tree() and item.material == effect.material:
-				_stage(effect)
-				if effect.power > 0.0 and not effect.second and (not effect.burst or (effect.phase > 0.0 and effect.phase < 0.99)):
-					var reach := effect.reach
-					if reach <= 0.0:
-						var extent := Vector2(effect.bounds.z, effect.bounds.w) * item.global_scale.abs()
-						reach = maxf(70.0, extent.length() * 1.45)
-					# A paired aura registers one emitter carrying both native layers' energy.
-					var power := effect.power * (2.0 if effect.paired else 1.0)
-					emitters[item] = {"color": effect.hue, "power": power, "reach": reach,
-						"local_light": effect.local_light}
+	if not _active:
+		return emitters
+	RenderingServer.global_shader_parameter_set(&"hot_procedural_clock", time)
+	# Walk the tracked index backwards so stale nodes can be dropped in place.
+	var index := _effects.size() - 1
+	while index >= 0:
+		var effect: Effect = _effects[index]
+		index -= 1
+		var item := effect.node
+		if not is_instance_valid(item):
+			_forget(effect)
+			continue
+		if effect_owner != null and item != effect_owner and not effect_owner.is_ancestor_of(item):
+			continue
+		if not item.is_visible_in_tree() or item.material != effect.material:
+			continue
+		_stage(effect)
+		if effect.power > 0.0 and not effect.second and (not effect.burst or (effect.phase > 0.0 and effect.phase < 0.99)):
+			# A paired aura registers one emitter carrying both native layers' energy.
+			var entry: Dictionary = effect.emitter
+			if entry.is_empty():
+				entry = {"color": effect.hue, "power": 0.0, "reach": 0.0, "local_light": false}
+				effect.emitter = entry
+			var reach := effect.reach
+			if reach <= 0.0:
+				var extent := Vector2(effect.bounds.z, effect.bounds.w) * item.global_scale.abs()
+				reach = maxf(70.0, extent.length() * 1.45)
+			entry["color"] = effect.hue
+			entry["power"] = effect.power * (2.0 if effect.paired else 1.0)
+			entry["reach"] = reach
+			entry["local_light"] = effect.local_light
+			emitters[item] = entry
 	return emitters
 
 
@@ -404,6 +464,25 @@ func _stage(effect: Effect) -> void:
 			rest = native.get_shader_parameter(&"modulate_color")
 		if not (rest is Color):
 			rest = Color.WHITE
+		if effect.paired and not second and owner != null:
+			# The pair registers one combined GI mask; fold the second layer's
+			# resting tint and opacity into the first layer's light-pass color.
+			var other: Variant = owner.get("_col2")
+			if other is Color and item is Sprite2D:
+				var first_color := rest as Color
+				var other_color := other as Color
+				var first_linear := first_color.srgb_to_linear()
+				var second_linear := other_color.srgb_to_linear()
+				var first_weight := first_color.a * _aura_layer_alpha(item as Sprite2D)
+				var other_sprite := _aura_second_layer(item as Sprite2D)
+				var second_alpha := _aura_layer_alpha(other_sprite) if other_sprite != null else 1.0
+				var second_weight := other_color.a * second_alpha
+				var total := maxf(2.0 * first_weight, 0.00001)
+				rest = Color(
+					(first_linear.r * first_weight + second_linear.r * second_weight) / total,
+					(first_linear.g * first_weight + second_linear.g * second_weight) / total,
+					(first_linear.b * first_weight + second_linear.b * second_weight) / total,
+					first_color.a).linear_to_srgb()
 		var elapsed: Variant = owner.get("_timeSinceLastEmit") if owner != null else null
 		var age := float(elapsed) if elapsed != null else 9999.0
 		var pulse := smoothstep(0.0, 0.08, age) * (1.0 - smoothstep(0.10, 0.42, age))

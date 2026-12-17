@@ -71,6 +71,9 @@ var _ground: SubViewport
 var _ground_batch: MultiMesh
 var _ground_rect := Rect2()
 var _ground_props := {}
+var _ground_free_slots: Array[int] = []
+var _ground_slots := 0
+var _ground_generation := 0
 var _heights: SubViewport
 var _height_batch: MultiMesh
 var _soft_height_batch: MultiMesh
@@ -352,6 +355,7 @@ func _set_world_hdr(enabled: bool) -> void:
 
 
 func _exit_tree() -> void:
+	_materials.procedural_effects.clear()
 	if _settings_set:
 		_set_world_hdr(false)
 		RenderingServer.global_shader_parameter_set(&"hot_scene_light_settings", Vector4.ZERO)
@@ -507,7 +511,12 @@ func _on_node_removed(node: Node) -> void:
 		_cavern_torch = null
 	_casters.erase(id)
 	_stamp_records.erase(id)
-	_ground_props.erase(id)
+	if _ground_props.has(id):
+		var prop: Array = _ground_props[id]
+		var slot: int = prop[3]
+		_clear_ground(slot)
+		_ground_free_slots.append(slot)
+		_ground_props.erase(id)
 	_torch_levels.erase(id)
 	_torch_centers.erase(id)
 
@@ -586,7 +595,8 @@ func _register(node: Node) -> void:
 					node.set_meta(&"hot_ground_prop", true)
 					var rect: Rect2 = node.get_rect()
 					var footprint := Vector2(clampf(rect.size.x * 0.42, 10., 54.), clampf(rect.size.y * 0.14, 7., 22.))
-					_ground_props[id] = [node, Vector2(rect.get_center().x, rect.end.y - footprint.y * 0.6), footprint]
+					_ground_props[id] = [node, Vector2(rect.get_center().x, rect.end.y - footprint.y * 0.6), footprint,
+						_take_ground_slot(), Transform2D.IDENTITY, false, Vector2.ZERO, Vector2.ZERO, -1]
 			if scenery and not _stamp_records[id].has("wall_sprite"):
 				var caster: Caster = _casters[id]
 				face = Vector2(node.to_global(caster.offset).y - node.global_position.y, caster.size.y * node.global_scale.abs().y * (0.65 if caster.rounded else 0.5))
@@ -704,7 +714,7 @@ func _caster(node: Node2D, offset: Vector2, size: Vector2, height: float, rounde
 	entry.opacity = opacity
 	entry.radiance_opacity = radiance_opacity
 	_casters[node.get_instance_id()] = entry
-	_stamp_records[node.get_instance_id()] = {"caster":entry,"center":Vector2.ZERO,"size":Vector2.ZERO}
+	_stamp_records[node.get_instance_id()] = {"caster":entry,"center":Vector2.ZERO,"size":Vector2.ZERO,"rotation":0.0}
 
 
 func _bind_stream(line: Line2D) -> void:
@@ -766,6 +776,21 @@ func _update_bounds() -> void:
 	RenderingServer.global_shader_parameter_set(&"hot_scene_light_bounds", value)
 
 
+func _take_ground_slot() -> int:
+	if not _ground_free_slots.is_empty():
+		return _ground_free_slots.pop_back()
+	var slot := _ground_slots
+	_ground_slots += 1
+	return slot
+
+
+func _clear_ground(slot: int) -> void:
+	if _ground_batch == null or slot >= _ground_batch.instance_count:
+		return
+	_ground_batch.set_instance_transform_2d(slot, Transform2D.IDENTITY.scaled(Vector2.ZERO))
+	_ground_batch.set_instance_custom_data(slot, Color(0, 0, 0, 0))
+
+
 func _stage_ground(solids: Array[Dictionary]) -> void:
 	if _ground_rect != _bounds:
 		_ground_rect = _bounds
@@ -773,14 +798,31 @@ func _stage_ground(solids: Array[Dictionary]) -> void:
 		_ground.size = Vector2i(_bounds.size / 2.0)
 		_ground.canvas_transform = Transform2D(Vector2.RIGHT * 0.5, Vector2.DOWN * 0.5, -origin * 0.5)
 		RenderingServer.global_shader_parameter_set(&"hot_ground_bounds", Vector4(origin.x, origin.y, _bounds.size.x, _bounds.size.y))
-	var count := 0
+	# Ground props keep a fixed slot and are only re-stamped when their pose,
+	# visibility or the batch allocation changes.
+	var count := _ground_slots
+	var needed := count + solids.size()
+	if needed > _ground_batch.instance_count:
+		_ground_batch.instance_count = maxi(needed * 2, _ground_batch.instance_count * 2)
+		_ground_generation += 1
 	var visible := _bounds.grow(64.0)
 	for prop: Array in _ground_props.values():
 		var sprite: Sprite2D = prop[0]
-		var center := sprite.to_global(prop[1])
-		if visible.has_point(center) and sprite.is_visible_in_tree():
-			_stamp_ground(count, center, prop[2] * sprite.global_scale.abs(), true)
-			count += 1
+		var pose := sprite.global_transform
+		var dirty: bool = int(prop[8]) != _ground_generation or prop[4] != pose
+		if dirty:
+			prop[8] = _ground_generation
+			prop[4] = pose
+			var center: Vector2 = pose * prop[1]
+			prop[6] = center
+			prop[7] = prop[2] * pose.get_scale().abs()
+		var shown: bool = sprite.is_visible_in_tree() and visible.has_point(prop[6])
+		if dirty or shown != bool(prop[5]):
+			prop[5] = shown
+			if shown:
+				_stamp_ground(int(prop[3]), prop[6], prop[7], true)
+			else:
+				_clear_ground(int(prop[3]))
 	for entry in solids:
 		var node: Node = entry.caster.node
 		if not (node is CollisionShape2D or node is CollisionPolygon2D or (node is Sprite2D and not entry.has("wall_sprite"))):
@@ -790,10 +832,6 @@ func _stage_ground(solids: Array[Dictionary]) -> void:
 			continue
 		_stamp_ground(count, entry.center, size, entry.caster.rounded)
 		count += 1
-	if count > _ground_batch.instance_count:
-		_ground_batch.instance_count = count * 2
-		_stage_ground(solids)
-		return
 	_ground_batch.visible_instance_count = count
 
 
@@ -1081,6 +1119,7 @@ func _draw_height_mask() -> Array[Dictionary]:
 			var record: Dictionary = _stamp_records[caster.node.get_instance_id()]
 			record.center = center
 			record.size = caster.size * pose.get_scale().abs()
+			record.rotation = pose.get_rotation()
 			solids.append(record)
 	if mode == RADIANCE_MODE:
 		return solids
@@ -1099,7 +1138,7 @@ func _draw_height_mask() -> Array[Dictionary]:
 			soft_count += 1
 		else:
 			opaque_count += 1
-		batch.set_instance_transform_2d(slot, Transform2D(caster.node.global_rotation, entry.size, 0.0, entry.center))
+		batch.set_instance_transform_2d(slot, Transform2D(entry.rotation, entry.size, 0.0, entry.center))
 		batch.set_instance_custom_data(slot, Color(caster.height, 1.0 if caster.rounded else 0.0, caster.opacity, 0.0))
 	_height_batch.visible_instance_count = opaque_count
 	_soft_height_batch.visible_instance_count = soft_count
@@ -1114,9 +1153,10 @@ func _choose_reflectors(solids: Array[Dictionary], emitters: Array[Dictionary]) 
 			continue
 		var center: Vector2 = solid.center
 		var size: Vector2 = solid.size
+		var angle: float = solid.rotation
 		for local_normal in [Vector2.LEFT, Vector2.RIGHT, Vector2.UP, Vector2.DOWN]:
-			var face_normal: Vector2 = local_normal.rotated(caster.node.global_rotation)
-			var offset: Vector2 = (local_normal * size * 0.5).rotated(caster.node.global_rotation)
+			var face_normal: Vector2 = local_normal.rotated(angle)
+			var offset: Vector2 = (local_normal * size * 0.5).rotated(angle)
 			var position := center + offset + face_normal * (HEIGHT_CELL * 1.5)
 			var weight := 0.0
 			for light in emitters:
