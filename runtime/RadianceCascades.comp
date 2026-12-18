@@ -429,6 +429,11 @@ void main() {
 	} else if (params.pass_index == 3) {
 		vec2 pos = vec2(point) + 0.5;
 		result = vec4(resolve_radiance(pos, 2), 0.0);
+		// Pass 3 reuses binding 0 for the masked area source. Keep contact
+		// energy local before floor transfer and secondary reflections.
+		if (params.jump != 0) {
+			result.rgb += texelFetch(emission_map, point, 0).rgb * 4.55;
+		}
 		if (params.power > 0.0 && distance(pos,params.focus) <= max(params.radius * 1.1, distance(params.eye,params.focus)+1.0)) {
 			result.a = gaze_visibility(pos);
 			result.rgb += gaze_energy(pos,result.a);

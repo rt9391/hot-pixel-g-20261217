@@ -117,6 +117,11 @@ vec3 hot_actor_color(vec3 original, vec3 albedo, vec3 sprite_normal, vec3 proper
 			vec3 wave_direction = normalize(vec3(gradient, max(center * 0.22, 0.02)));
 			diffuse_rc += nearby * clamp(0.90 + (dot(normal, wave_direction) - wave_direction.z) * directional_contrast, 0.19, 1.85);
 		}
+#ifdef HOT_PALACE_FLOOR
+		// The stone already receives the polished floor lobe. Its authored
+		// tilt otherwise adds a second, displaced highlight from player fill.
+		specular_rc = vec3(0.0);
+#endif
 		if (hot_swordsman_receiver) {
 			diffuse_rc += vec3(0.10);
 		}

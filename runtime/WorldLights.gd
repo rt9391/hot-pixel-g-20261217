@@ -60,6 +60,10 @@ var _world: Node2D
 var _view: Viewport
 var _resolve: ShaderMaterial
 var _native_hdr := false
+var _behind_view: SubViewport
+var _behind_native: ShaderMaterial
+var _behind_resolve: ShaderMaterial
+var _behind_hdr := false
 var _camp_fire: AnimatedSprite2D
 var _cavern_key := Vector4.ZERO
 var _cavern_torch: AnimatedSprite2D
@@ -117,6 +121,18 @@ func install(world: Node2D, initial_mode := 2) -> void:
 		_native_hdr = _view.use_hdr_2d
 		_resolve = ShaderMaterial.new()
 		_resolve.shader = preload("WorldResolve.gdshader")
+		# Both cameras draw the player. Match their HDR and tone mapping so
+		# the native checker only reveals silhouettes behind real occluders.
+		var behind := _view.get_parent().get_parent().get_node_or_null("BehindWallsContainer/BehindWallsViewport") as SubViewport
+		if behind != null and behind.get_parent() is SubViewportContainer:
+			var native := behind.get_parent().material as ShaderMaterial
+			if native != null and native.shader != null and native.shader.resource_path == "res://UI/dither_transparency.gdshader":
+				_behind_view = behind
+				_behind_hdr = behind.use_hdr_2d
+				_behind_native = native
+				_behind_resolve = ShaderMaterial.new()
+				_behind_resolve.shader = _resolve.shader
+				_behind_resolve.set_shader_parameter("behind_walls", true)
 	if world.scene_file_path == CAMP_SCENE:
 		_camp_fire = world.get_node_or_null("Bonfire/Wood/Fire") as AnimatedSprite2D
 	if world.scene_file_path == CAVERN_SCENE:
@@ -350,6 +366,11 @@ func _set_world_hdr(enabled: bool) -> void:
 	if hdr or container.material == _resolve:
 		container.material = _resolve if hdr else null
 		_view.use_hdr_2d = hdr or _native_hdr
+	if is_instance_valid(_behind_view):
+		var overlay := _behind_view.get_parent() as SubViewportContainer
+		if overlay != null and (overlay.material == _behind_native or overlay.material == _behind_resolve):
+			_behind_view.use_hdr_2d = hdr or _behind_hdr
+			overlay.material = _behind_resolve if hdr else _behind_native
 	if _bloom_material != null:
 		_bloom_material.set_shader_parameter("bloom_strength",0.132 if hdr else 0.28)
 
@@ -593,10 +614,12 @@ func _register(node: Node) -> void:
 				var asset := String(node.texture.resource_path.get_file()).to_lower()
 				if asset.begins_with("vault_pillar_") or asset.begins_with("bog_pillars_") or asset.begins_with("bog_statue_") or asset.begins_with("archives_deco_statue") or asset.begins_with("archives_deco_coveredstatue") or asset.begins_with("palace_statue_lord") or asset.begins_with("palace_pillar_basic_big") or asset.begins_with("palace_pillar_twisted_big"):
 					node.set_meta(&"hot_ground_prop", true)
-					var rect: Rect2 = node.get_rect()
-					var footprint := Vector2(clampf(rect.size.x * 0.42, 10., 54.), clampf(rect.size.y * 0.14, 7., 22.))
-					_ground_props[id] = [node, Vector2(rect.get_center().x, rect.end.y - footprint.y * 0.6), footprint,
-						_take_ground_slot(), Transform2D.IDENTITY, false, Vector2.ZERO, Vector2.ZERO, -1]
+					# Registered palace circles already contribute a ground stamp.
+					if not _palace_pillar(node):
+						var rect: Rect2 = node.get_rect()
+						var footprint := Vector2(clampf(rect.size.x * 0.42, 10., 54.), clampf(rect.size.y * 0.14, 7., 22.))
+						_ground_props[id] = [node, Vector2(rect.get_center().x, rect.end.y - footprint.y * 0.6), footprint,
+							_take_ground_slot(), Transform2D.IDENTITY, false, Vector2.ZERO, Vector2.ZERO, -1]
 			if scenery and not _stamp_records[id].has("wall_sprite"):
 				var caster: Caster = _casters[id]
 				face = Vector2(node.to_global(caster.offset).y - node.global_position.y, caster.size.y * node.global_scale.abs().y * (0.65 if caster.rounded else 0.5))
@@ -692,8 +715,22 @@ func _contact_rect(node: Node) -> Rect2:
 	return Rect2()
 
 
+func _palace_pillar(node: Node) -> bool:
+	return node != null and node.scene_file_path.begins_with("res://Environments/Level5/walltiles/palace_pillar_")
+
+
 func _try_collision(node: Node2D) -> void:
-	if not node.get_parent() is StaticBody2D or _breakable_for(node) == null:
+	var body := node.get_parent()
+	if not body is StaticBody2D:
+		return
+	# Arches are walkable between posts. Only the native circle at the foot
+	# blocks the world light field and the aura transmission rays.
+	if node is CollisionShape2D and node.shape is CircleShape2D and _palace_pillar(body.get_parent()):
+		var foot := _contact_rect(node)
+		if foot.has_area():
+			_caster(node, foot.get_center(), foot.size, 72.0, true, Color(0.69, 0.66, 0.62))
+		return
+	if _breakable_for(node) == null:
 		return
 	var rounded := _round_contact(node)
 	var rect := _contact_rect(node)

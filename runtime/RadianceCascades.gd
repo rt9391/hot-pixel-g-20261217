@@ -36,6 +36,8 @@ var blocker_count := 0
 var character_blocker_count := 0
 var raster_cpu_ms := 0.0
 var emission_view: SubViewport
+var _area_view: SubViewport
+var _area_resolve: TextureRect
 var _shape_view: SubViewport
 var bloom_source_view: SubViewport
 var wall_view: SubViewport
@@ -111,6 +113,22 @@ func _ready() -> void:
 	resolve.material = resolve_material
 	emission_view.add_child(resolve)
 	wall_view = _viewport("RadianceWalls", emission_view)
+	# Rasterize the occluded aura once. The cascade gets the diffuse share,
+	# while the direct resolve samples its original narrow cores.
+	_area_view = _viewport("RadianceArea", emission_view)
+	_area_resolve = TextureRect.new()
+	_area_resolve.texture = _area_view.get_texture()
+	_area_resolve.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_area_resolve.size = Vector2(SIZE)
+	_area_resolve.visibility_layer = PLAYER_FILL_LAYER
+	_area_resolve.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var area_material := ShaderMaterial.new()
+	area_material.shader = MASK_RESOLVE
+	area_material.set_shader_parameter(&"sample_pairs", 1)
+	area_material.set_shader_parameter(&"energy_scale", 0.36)
+	_area_resolve.material = area_material
+	_area_resolve.hide()
+	emission_view.add_child(_area_resolve)
 	local_view = _viewport("RadianceWeaponLight", self)
 	local_mask_view = _viewport("RadianceWeaponMasks", emission_view)
 	local_mask_view.size = SIZE * 4
@@ -174,6 +192,9 @@ func set_active(enabled: bool) -> void:
 	wall_view.render_target_update_mode = update
 	if bloom_source_view != null:
 		bloom_source_view.render_target_update_mode = update
+	if not active:
+		_area_view.render_target_update_mode = SubViewport.UPDATE_DISABLED
+		_area_resolve.hide()
 	if not active and publish_world_field:
 		RenderingServer.global_shader_parameter_set(&"hot_rc_bounds", Vector4.ZERO)
 		RenderingServer.global_shader_parameter_set(&"hot_rc_has_local_light", false)
@@ -232,6 +253,7 @@ func stage(world_rect: Rect2, emitters: Array[Dictionary], solids: Array[Diction
 	_reserve(_emitter_batch, emitters.size())
 	emitter_count = 0
 	mask_count = 0
+	var area_active := false
 	var previous_local := local_mask_count > 0
 	local_mask_count = 0
 	var points := 0
@@ -258,10 +280,12 @@ func stage(world_rect: Rect2, emitters: Array[Dictionary], solids: Array[Diction
 			# Analytic disks need no sprite resolve. Draw directly into GI
 			# so the visible-emission viewport can exclude them from bloom.
 			if light.get("area_emitter", false):
-				target = emission_view
+				target = _area_view
 			if not _paint_mask(mask_to_field, source, target, ink * mask_gain, false,
 					light.get("mask_texture"), light.get("mask_shader"), gain * mask_gain, light.get("mask_frame")):
 				continue
+			if target == _area_view:
+				area_active = true
 			if local:
 				local_mask_count += 1
 			mask_count += 1
@@ -330,6 +354,8 @@ func stage(world_rect: Rect2, emitters: Array[Dictionary], solids: Array[Diction
 			blocker_count += 1
 			_has_reflectors = _has_reflectors or surface.reflectance != Color.BLACK
 	_masks.finish()
+	_area_resolve.visible = area_active
+	_area_view.render_target_update_mode = SubViewport.UPDATE_ALWAYS if area_active else SubViewport.UPDATE_DISABLED
 	var local_active := local_mask_count > 0
 	if local_active:
 		_local_material.set_shader_parameter(&"reach_uv", Vector2.ONE * WAVE_LIGHT_DISTANCE / bounds.size)
@@ -405,7 +431,8 @@ func _submit_frame() -> void:
 		RenderingServer.call_on_render_thread(_solve.bind(emission_view.get_texture().get_rid(),
 			wall_view.get_texture().get_rid(), bounds, bounce_enabled and _has_reflectors, falloff, _grid_origin,
 			wall_emission_projection and blocker_count > character_blocker_count, _history_epoch,
-			floor_view.get_texture().get_rid() if floor_view != null else RID(), floor_enabled and bounce_enabled, gaze))
+			floor_view.get_texture().get_rid() if floor_view != null else RID(), floor_enabled and bounce_enabled, gaze,
+			_area_view.get_texture().get_rid() if _area_resolve.visible else RID()))
 
 
 func _initialize() -> void:
@@ -458,7 +485,7 @@ func _texture(size: Vector2i) -> RID:
 
 
 func _solve(emission: RID, walls: RID, world_rect: Rect2, bounce: bool, falloff: float, grid_origin: Vector2i,
-		project_emission: bool, epoch: int, terrain: RID, use_floor: bool, beam: Dictionary) -> void:
+		project_emission: bool, epoch: int, terrain: RID, use_floor: bool, beam: Dictionary, area: RID) -> void:
 	if not _pipeline.is_valid() or not active or epoch != _history_epoch:
 		return
 	var emission_rd := RenderingServer.texture_get_rd_texture(emission)
@@ -506,7 +533,8 @@ func _solve(emission: RID, walls: RID, world_rect: Rect2, bounce: bool, falloff:
 	_rd.compute_list_bind_compute_pipeline(commands, _pipeline)
 	_solve_levels(commands, _seed[front], false, falloff, enabled)
 	var tiles: RID = _cascades[0] if enabled else _direct_tiles
-	_dispatch(commands, 3, 0, 0, false, _empty, tiles, _empty, _direct, SIZE)
+	var area_rd := RenderingServer.texture_get_rd_texture(area) if area.is_valid() else RID()
+	_dispatch(commands, 3, 0, int(area_rd.is_valid()), false, _empty, tiles, _empty, _direct, SIZE, 0.0, area_rd)
 	if enabled:
 		_dispatch(commands, 11, 0, 0, false, tiles, _empty, _direct, _direct_tiles, SIZE)
 	if _floor.is_valid():
@@ -574,13 +602,15 @@ func _solve_levels(commands: int, distance_field: RID, bounce: bool, falloff: fl
 
 
 func _dispatch(commands: int, pass_index: int, level: int, jump: int, bounce: bool,
-		source: RID, upper: RID, reflection: RID, target: RID, size: Vector2i, falloff := 0.0) -> void:
+		source: RID, upper: RID, reflection: RID, target: RID, size: Vector2i, falloff := 0.0, area_rd := RID()) -> void:
 	_push_constants.encode_s32(0, pass_index)
 	_push_constants.encode_s32(4, level)
 	_push_constants.encode_s32(8, jump)
 	_push_constants.encode_s32(12, int(bounce))
 	_push_constants.encode_float(16, falloff)
 	var emission := _bound_inputs[0] if pass_index == 7 else _solve_emission
+	if area_rd.is_valid():
+		emission = area_rd
 	_rd.compute_list_bind_uniform_set(commands, _set_for(source, upper, reflection, target, emission), 0)
 	_rd.compute_list_set_push_constant(commands, _push_constants, _push_constants.size())
 	_rd.compute_list_dispatch(commands, ceili(size.x / 8.0), ceili(size.y / 8.0), 1)

@@ -5,7 +5,7 @@ const HIT_BATCH := preload("RadianceHitBatch.gd")
 
 const TRANSMISSION := """
 global uniform sampler2D hot_rc_walls : filter_nearest, repeat_disable;
-float hot_transmission(vec2 start, vec2 ray) {
+float hot_transmission(vec2 start, vec2 ray, bool area_light) {
 	int steps = clamp(int(ceil(length(ray) * 1.5)), 1, 128);
 	float transmission = 1.0;
 	float peak = 0.0;
@@ -13,7 +13,12 @@ float hot_transmission(vec2 start, vec2 ray) {
 	for (int k = 1; k <= steps; ++k) {
 		ivec2 q = ivec2(floor(start + ray * (float(k) / float(steps))));
 		if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, textureSize(hot_rc_walls, 0)))) { continue; }
-		float a = texelFetch(hot_rc_walls, q, 0).a;
+		vec4 stamp = texelFetch(hot_rc_walls, q, 0);
+		// RC draws black actor footprints first and reflective solids over them.
+		// The area source stays continuous. Actors shadow it in the GI solve,
+		// including overlapping footprints whose combined alpha reaches 0.98.
+		if (area_light && max(stamp.r, max(stamp.g, stamp.b)) <= 0.0001) { stamp.a = 0.0; }
+		float a = stamp.a;
 		if (a >= 0.98) { return 0.0; }
 		if (a <= 0.02) { caster = false; peak = 0.0; }
 		else if (!caster && a > peak) {
@@ -27,7 +32,7 @@ float hot_transmission(vec2 start, vec2 ray) {
 const STROKE := TRANSMISSION + """
 uniform vec2 hot_stroke_center;
 float hot_stroke_visibility(vec2 uv) {
-	return hot_transmission(hot_stroke_center, uv * vec2(textureSize(hot_rc_walls, 0)) - hot_stroke_center);
+	return hot_transmission(hot_stroke_center, uv * vec2(textureSize(hot_rc_walls, 0)) - hot_stroke_center, false);
 }
 """
 var _stroke_shader: Shader

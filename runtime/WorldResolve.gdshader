@@ -1,6 +1,14 @@
 shader_type canvas_item;
 render_mode unshaded;
+uniform bool behind_walls = false;
 void fragment() {
+ if (behind_walls) {
+  // Don't composite translucent contact shadows over the visible player twice.
+  if (COLOR.a < 0.65) discard;
+  vec2 stride = max(vec2(1.0), round(1.0 / (vec2(940.0,560.0) * SCREEN_PIXEL_SIZE)));
+  vec2 phase = mod(FRAGCOORD.xy, 2.0 * stride);
+  if ((phase.x <= stride.x) == (phase.y <= stride.y)) discard;
+ }
  vec3 scene=max(COLOR.rgb,vec3(0.0))*1.12;
  // Preserve midtones. Shoulder rolls over highlights while retaining source hue.
  float peak=max(scene.r,max(scene.g,scene.b));

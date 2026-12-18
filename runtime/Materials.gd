@@ -286,6 +286,7 @@ func apply(item: CanvasItem, elevated: bool, actor: Node, rim_receiver := false,
 	var mask := _material_masks.for_texture(texture) if native_normal else null
 	var baked_normal := _scenery_normals.for_texture(texture) if not native_normal and item is Sprite2D else null
 	var normal_mapped := native_normal or baked_normal != null
+	var floor_tile := _floor_normal_tile(item, material) if native_normal and ground >= 0.0 else Vector2i.ZERO
 	var scenery_receiver := normal_mapped and actor == null
 	var rim := (rim_receiver and shadow == Vector2.ZERO and texture != null
 		and not "shadow" in String(item.name).to_lower())
@@ -299,6 +300,7 @@ func apply(item: CanvasItem, elevated: bool, actor: Node, rim_receiver := false,
 	var normal_id := baked_normal.get_instance_id() if baked_normal != null else 0
 	var key := "%d/%d/%s/%d/%d/%d/%d/%d/%d/%d/%s/%d" % [material_id, int(elevated), shadow, int(normal_mapped), mask_id,
 		int(swordsman_receiver), int(scenery_receiver), int(rim), int(upright_scenery), normal_id, pixel, int(pixel_rim_anchor)]
+	if floor_tile != Vector2i.ZERO:key += "/tile" + str(floor_tile)
 	if grounded_legs:key += "/grounded_legs"
 	if wall_face:key += "/wall"
 	if face.y > 0.0:key += "/front" + str(face)
@@ -307,7 +309,7 @@ func apply(item: CanvasItem, elevated: bool, actor: Node, rim_receiver := false,
 	var variant: ShaderMaterial = _variants.get(key) if not dynamic else null
 	if variant == null:
 		var shader := _make_shader(old_shader, shadow.x > 0.0, normal_mapped, mask != null, rim, baked_normal != null,
-			use_pixel, pixel_rim_anchor, wall_face, ground > -2.0)
+			use_pixel, pixel_rim_anchor, wall_face, ground > -2.0, floor_tile)
 		if shader == null:
 			return
 		variant = ShaderMaterial.new()
@@ -460,16 +462,23 @@ func _frame_style(style: StringName) -> String:
 		&"aura":
 			return """
 		float radial = length(UV - vec2(0.5)) * 2.0;
+		// Spatial ease-in, independent of the cast timer. Preserve the native range.
+		float u = clamp(radial / 0.90, 0.0, 1.0);
+		float outward = u * u * u * (1.0 - smoothstep(0.90, 1.0, radial));
 		// Both native layers illuminate the scene, with their resting tints.
 		// The native flash tween must not multiply the pulse a second time.
 		float pulse = aura_pulse * clamp(FLASH_INTENSITY, 0.0, 1.0);
 		float opacity_scale = hot_pixel_tint.a * mix(1.0, ABILITY_ALPHA, ability_alpha_weight);
 		if (hot_pixel_light_pass) {
 			float extent = max(length(aura_x), length(aura_y));
-			float density = 54.0 * clamp(252.0 / max(extent, 1.0), 0.4, 1.6);
-			float profile = smoothstep(0.43, 0.74, radial) * (1.0 - smoothstep(0.79, 1.0, radial));
-			COLOR.rgb = aura_base.rgb * brighten * vec3(1.10, 1.06, 0.92) * density * mix(0.12, 0.52, pulse);
-			COLOR.a = aura_base.a * opacity_scale * aura_visibility(UV) * profile;
+			float density = 21.0 * clamp(252.0 / max(extent, 1.0), 0.4, 1.6);
+			vec2 ray_offset = aura_x * (UV.x - 0.5) + aura_y * (UV.y - 0.5);
+			vec3 beam = vec3(0.0);
+			if (outward > 0.0) {
+				beam = aura_rays(ray_offset, radial, hot_procedural_clock, true);
+			}
+			COLOR.rgb = aura_base.rgb * brighten * vec3(1.10, 1.06, 0.92) * beam * density * mix(0.075, 0.52, pulse);
+			COLOR.a = aura_base.a * opacity_scale * aura_visibility(UV) * outward;
 		} else {
 			// Draw the combined palette once. Keep the hero clear in world
 			// space even as the two original sprite quads counter-rotate.
@@ -478,11 +487,11 @@ func _frame_style(style: StringName) -> String:
 			float hole = min(32.0, 0.36 * radius);
 			float dist = length((offset + vec2(0.0, 11.0)) * vec2(1.0, 0.84));
 			float envelope = smoothstep(hole, hole + min(21.0, 0.24 * radius), dist)
-				* (1.0 - smoothstep(0.85, 1.0, radial));
+				* outward;
 			COLOR = vec4(0.0);
 			if (aura_draw && envelope > 0.0 && radial > 0.0) {
 				float visible = aura_visibility(UV);
-				vec3 ink = aura_rays(offset, radial, hot_procedural_clock);
+				vec3 ink = aura_rays(offset, radial, hot_procedural_clock, false);
 				COLOR = vec4(ink, opacity_scale * envelope * mix(0.40, 1.0, pulse) * mix(0.20, 1.0, visible));
 			}
 		}
@@ -522,7 +531,7 @@ uniform vec4 aura_base : source_color = vec4(1.0);
 uniform float aura_pulse = 0.0;
 uniform bool aura_draw = true;
 
-vec3 aura_rays(vec2 offset, float radial, float clock_s) {
+vec3 aura_rays(vec2 offset, float radial, float clock_s, bool emitting) {
 	const vec3 hues[8] = vec3[8](
 		vec3(1.0,0.70,0.15),vec3(1.0,0.36,0.17),vec3(0.84,0.19,0.65),vec3(1.0,0.56,0.25),
 		vec3(0.99,0.74,0.21),vec3(0.94,0.32,0.41),vec3(0.71,0.20,0.74),vec3(1.0,0.48,0.19));
@@ -533,9 +542,18 @@ vec3 aura_rays(vec2 offset, float radial, float clock_s) {
 		float k = mod(nearest + float(j), 32.0);
 		float skew = 0.052 * sin(k * 2.399) + 0.026 * sin(clock_s * 0.73 + k * 1.57);
 		float delta = sector - nearest - float(j) - skew;
+		if (emitting) {
+			// Narrow emission cores share the soft visible rays' world directions.
+			// Widen angularly near the hero to keep the light strips continuous.
+			float width = 0.12 + 0.056 / max(radial, 0.35);
+			float across = delta / width;
+			vec3 tint = mix(vec3(1.0), hues[int(k) % 8] / vec3(0.94, 0.44, 0.35), 0.55);
+			ink += tint * (0.35 / width) * exp(-0.5 * across * across);
+			continue;
+		}
 		float phase = 1.52 * sin(k * 2.399) + 0.55 * cos(k * 1.57);
 		float wave = 0.5 + 0.5 * cos(radial * 8.946 - clock_s * 4.25 - phase);
-		ink += hues[int(k) % 8] * exp(-2.835 * delta * delta) * (0.048 + 0.157 * wave * wave);
+		ink += hues[int(k) % 8] * exp(-2.835 * delta * delta) * (0.056 + 0.136 * wave * wave);
 	}
 	return ink;
 }
@@ -545,7 +563,7 @@ float aura_visibility(vec2 uv) {
 	vec2 cell_scale = vec2(textureSize(hot_rc_walls, 0)) / hot_key_bounds.zw;
 	vec2 start = (aura_origin - hot_key_bounds.xy) * cell_scale;
 	vec2 ray = (aura_x * (uv.x - 0.5) + aura_y * (uv.y - 0.5)) * cell_scale;
-	return hot_transmission(start, ray);
+	return hot_transmission(start, ray, true);
 }
 """)
 		source = _append_processor(source, "vertex", """
@@ -765,6 +783,36 @@ func _sprite_texture(item: CanvasItem) -> Texture2D:
 	return texture
 
 
+# Cavern and palace floors use unpadded normals, but Godot repacks each diffuse
+# atlas cell with a one-texel gutter. Verify both the pair and runtime layout.
+func _floor_normal_tile(item: CanvasItem, material: ShaderMaterial) -> Vector2i:
+	if not (item is TileMap or item is TileMapLayer):
+		return Vector2i.ZERO
+	var tiles: TileSet = item.tile_set
+	var normal := material.get_shader_parameter(&"normal_map") as Texture2D
+	if tiles == null or normal == null:
+		return Vector2i.ZERO
+	var diffuse := ""
+	match normal.resource_path:
+		"res://Sprites/environments/gravel_tiles_norm.png": diffuse = "gravel_tiles.png"
+		"res://Sprites/environments/debris_tiles_normal.png": diffuse = "debris_tiles.png"
+		"res://Sprites/environments/palace/floor/palace_floortiles_normals.png": diffuse = "palace_floortiles.png"
+		_: return Vector2i.ZERO
+	for index in tiles.get_source_count():
+		var atlas := tiles.get_source(tiles.get_source_id(index)) as TileSetAtlasSource
+		if atlas == null or not atlas.use_texture_padding or atlas.texture == null:
+			continue
+		if atlas.texture.resource_path.get_file() != diffuse or atlas.texture.get_size() != normal.get_size():
+			continue
+		var tile := atlas.texture_region_size
+		if atlas.margins != Vector2i.ZERO or atlas.separation != Vector2i.ZERO:
+			continue
+		var padded := atlas.get_atlas_grid_size() * (tile + Vector2i(2, 2))
+		if Vector2i(atlas.get_runtime_texture().get_size()) == padded:
+			return tile
+	return Vector2i.ZERO
+
+
 func _uses_native_normal(material: ShaderMaterial) -> bool:
 	if not "NORMAL =" in material.shader.code:
 		return false
@@ -773,12 +821,13 @@ func _uses_native_normal(material: ShaderMaterial) -> bool:
 
 
 func _make_shader(original: Shader, contact: bool, normal_mapped: bool, material_mask: bool, rim: bool,
-		baked_normal: bool, pixel: bool, pixel_rim_anchor: bool, wall_face: bool, ground: bool) -> Shader:
+		baked_normal: bool, pixel: bool, pixel_rim_anchor: bool, wall_face: bool, ground: bool, floor_tile: Vector2i) -> Shader:
 	var id := original.get_instance_id() if original != null else 0
 	var key := "%d/%d/%d/%d/%d/%d/%d/%d" % [id, int(contact), int(normal_mapped), int(material_mask), int(rim),
 		int(baked_normal), int(pixel), int(pixel_rim_anchor)]
 	if wall_face:key += "/wall"
 	if ground:key += "/ground"
+	if floor_tile != Vector2i.ZERO:key += "/tile" + str(floor_tile)
 	if _shaders.has(key):
 		return _shaders[key]
 	var source := _native_source(original)
@@ -799,12 +848,25 @@ func _make_shader(original: Shader, contact: bool, normal_mapped: bool, material
 	var insert := modes.get_end() if modes != null else source.find(";") + 1
 	var snippets := _snippet + ("\n" + _contact_snippet if contact else "")
 	if ground:snippets += "\n" + _ground_snippet
+	if floor_tile != Vector2i.ZERO:
+		snippets += """
+vec2 hot_tile_normal_uv(vec2 uv, vec2 atlas_size, vec2 plane_size) {
+	vec2 tile = vec2(%d.0, %d.0);
+	vec2 p = uv * atlas_size;
+	vec2 cell = floor(p / (tile + 2.0));
+	vec2 local = clamp(p - cell * (tile + 2.0) - 1.0, vec2(0.5), tile - 0.5);
+	return (cell * tile + local) / plane_size;
+}
+""" % [floor_tile.x, floor_tile.y]
+		source = source.replace("texture(normal_map, UV)", "texture(normal_map, hot_tile_normal_uv(UV, vec2(textureSize(TEXTURE, 0)), vec2(textureSize(normal_map, 0))))")
 	if wall_face:snippets = "#define HOT_WALL_FACE\n" + snippets
 	if normal_mapped:
 		if material_mask:
 			snippets += "\n#define HOT_ACTOR_MATERIAL\n"
 		if baked_normal:
 			snippets += "\nuniform sampler2D hot_baked_normal : filter_nearest, repeat_disable;\n"
+		if floor_tile == Vector2i(256, 192):
+			snippets = "#define HOT_PALACE_FLOOR\n" + snippets
 		snippets += "\n" + _actor_snippet
 	if rim:
 		snippets += "\n" + _rim_snippet
