@@ -1,6 +1,6 @@
 # HoT Pixel G · 苦痛殿堂像素光影增强 Mod
 
-[下载 HoT-Pixel-G.zip / Download the mod](https://github.com/rt9391/hot-pixel-g-20261217/releases/download/v2026.12.17/HoT-Pixel-G.zip) · Windows · 449 MiB
+[下载 HoT-Pixel-G.zip / Download the mod](https://github.com/rt9391/hot-pixel-g-20261217/releases/download/v2026.12.18/HoT-Pixel-G.zip) · Windows · 449 MiB
 
 ## 这是什么
 
