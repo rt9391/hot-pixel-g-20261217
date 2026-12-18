@@ -1,0 +1,41 @@
+# biliup-rs 投稿配置：biliup upload -c biliup-config.yaml
+limit: 3
+streamers:
+  "C:/Users/93915/WorkBuddy/2026-12-17-21-22-14/HoT-Pixel-G_highlights_1080p.mp4":
+    copyright: 1
+    source: ""
+    tid: 17
+    cover: "C:/Users/93915/WorkBuddy/2026-12-17-21-22-14/HoT-Pixel-G_cover_1080p.jpg"
+    title: "《苦痛殿堂》光影增强 MOD 实机：火焰、冰霜、闪电真的会照亮地面"
+    desc_format_id: 0
+    desc: |
+      《苦痛殿堂》（Halls of Torment）非官方画面增强 MOD「HoT Pixel G」的实机高光剪辑：
+      火焰、冰霜、奥术、闪电等光源会实时照亮地面、角色与障碍物并投下长影，带间接光与 Radiance Cascades 全局光照，部分角色动作与技能特效使用补帧动画。
+
+      MOD 仓库与下载：https://github.com/rt9391/hot-pixel-g-20261217
+
+      （非官方 MOD，与 Chasing Carrots 无隶属关系；游戏画面、音乐与音效均来自游戏本体。）
+
+      章节：
+      00:00 火光与石像长影
+      00:15 全局光照·洞穴探索
+      00:36 雷击与绿色光池
+      00:47 奥术光球与光束
+      01:16 冰霜光球点亮地面
+      01:39 Boss 波·紫色奥术池
+      02:09 火焰 + 冰霜 + 闪电混战
+      02:35 密集冰球光效
+      02:59 高频技能光
+      03:26 满屏弹幕与长影
+      03:50 闪电连击
+      04:22 收尾高光
+    dynamic: ""
+    tag: "苦痛殿堂,Halls of Torment,像素游戏,光影,MOD,画质增强,游戏实机,单机游戏"
+    dtime: ~
+    dolby: 0
+    lossless_music: 0
+    interactive: 0
+    subtitle:
+      open: 0
+      lan: ""
+    open_subtitle: false
