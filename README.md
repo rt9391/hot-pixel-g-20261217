@@ -1,6 +1,6 @@
 # HoT Pixel G · 苦痛殿堂像素光影增强 Mod
 
-[下载 HoT-Pixel-G.zip / Download the mod](https://github.com/rt9391/hot-pixel-g-20261217/releases/download/v2026.12.18/HoT-Pixel-G.zip) · Windows · 449 MiB
+[下载 HoT-Pixel-G.zip / Download the mod](https://github.com/rt9391/hot-pixel-g-20261217/releases/download/v2026.12.21/HoT-Pixel-G.zip) · Windows · 451 MiB · [v2026.12.21 更新说明](https://github.com/rt9391/hot-pixel-g-20261217/releases/tag/v2026.12.21)
 
 ## 这是什么
 
@@ -21,7 +21,7 @@ HoT Pixel G 是《苦痛殿堂》（Halls of Torment）的非官方画面增强 
 ## 安装与使用
 
 1. 先在 Windows 上安装 Steam 版《苦痛殿堂》本体。
-2. 下载上方的 **HoT-Pixel-G.zip**，完整解压到独立文件夹。GitHub 自动生成的 Source code 压缩包只含仓库说明。
+2. 下载上方的 **HoT-Pixel-G.zip**，完整解压到新的独立文件夹。GitHub 自动生成的 Source code 压缩包缺少运行所需的预制资源。
 3. 双击 **Start-Mod.cmd**，启动器会查找 Steam 安装目录并核对游戏文件。
 4. 游戏中按 **F7** 循环切换原始光照、直接光、直接光加反弹光和 Radiance Cascades 全局光照。默认使用全局光照。
 
@@ -32,6 +32,15 @@ HoT Pixel G 是《苦痛殿堂》（Halls of Torment）的非官方画面增强 
 ```
 
 此版本只支持与随包 compatibility.json 匹配的游戏文件。游戏更新后如果校验失败，请等待兼容版本。要恢复原版，从 Steam 正常启动游戏即可。
+
+**可选存档**：[HoT_profile.dat](https://github.com/rt9391/hot-pixel-g-20261217/releases/download/v2026.12.21/HoT_profile.dat)（2026-12-21）。安装 Mod 无需下载存档。替换会覆盖自己的进度，请先退出游戏并备份原存档，留意 Steam 云同步方向。
+
+## 已知问题与反馈
+
+- [#1 着火敌人附近的地面反光过亮、范围过大](https://github.com/rt9391/hot-pixel-g-20261217/issues/1)
+- [#2 战斗后期同屏敌人极多时严重掉帧](https://github.com/rt9391/hot-pixel-g-20261217/issues/2)
+
+反馈画面问题时，可运行 **Start-Snapshot.cmd**。它与普通入口共用渲染管线，额外提供抓帧功能。按 **F8** 直接保存，或按 **Shift+F8** 定格，左键标点后按 **F8** 保存。快照保存在游戏目录的 `gi_snapshots` 文件夹中。
 
 ## English
 
@@ -47,4 +56,4 @@ Download **HoT-Pixel-G.zip** from Releases, extract it to a separate folder and 
 
 The Radiance Cascades shader is adapted from Sohojoe's work. See runtime/RadianceCascades.comp and runtime/RadianceCascades-LICENSE.txt in the download for attribution and the Apache 2.0 license.
 
-**ZIP SHA-256** `0791dd4e5e83d4801fab12064cb92907953846dc9872ffca8bd4e624cb03cfb3`
+**ZIP SHA-256** `6860c61795445ad2c63430664abae500c23908593054e0394e5b9d5aaf25b99f`

@@ -1,19 +1,36 @@
+#define HOT_GROUND_SURFACE
 global uniform sampler2D hot_ground_mask : filter_linear,repeat_disable;
 global uniform vec4 hot_ground_bounds;
 uniform float hot_ground_wet;
-float hot_ground_hash(vec2 p){
- uvec2 cell=uvec2(ivec2(p));
- uint h=cell.x*1597334677u ^ cell.y*3812015801u;
- h=(h^(h>>16u))*2246822519u;
- h=(h^(h>>13u))*3266489917u;
- return float(h^(h>>16u))*(1.0/4294967296.0);
+global uniform bool hot_has_floor_fire;
+global uniform sampler2D hot_fire_reflection : filter_linear,repeat_disable;
+
+// Remove only the fire RGB, leaving sky and other lamp colours intact.
+// Their moments must also exclude fire or a streak will follow an invisible lamp.
+vec3 hot_floor_fire(vec2 uv,vec2 tile,inout vec3 other,inout vec4 field){
+ if(!hot_has_floor_fire)return vec3(0.);
+ vec2 margin=vec2(1.,3.)/vec2(textureSize(hot_fire_reflection,0));
+ vec2 p=(tile+clamp(uv,margin,1.-margin))/vec2(2.,6.);
+ other=max(other-texture(hot_fire_reflection,p+vec2(0.,1./3.)).rgb,vec3(0.));
+ field=texture(hot_fire_reflection,p+vec2(0.,2./3.));
+ return texture(hot_fire_reflection,p).rgb;
 }
-float hot_ground_noise(vec2 p){
- vec2 i=floor(p),f=fract(p);
- f=f*f*(3.0-2.0*f);
- return mix(mix(hot_ground_hash(i),hot_ground_hash(i+vec2(1.,0.)),f.x),
- mix(hot_ground_hash(i+vec2(0.,1.)),hot_ground_hash(i+1.),f.x),f.y);
+
+// The source height still defines a light direction directly below a lamp.
+// Blend the two specular responses, so their halfway vectors cannot form a third glint.
+float hot_floor_specular(vec3 normal, vec2 axis, vec4 field, float exponent) {
+	vec3 broad = normalize(vec3(axis, 0.48));
+	vec3 eye = vec3(0.0, 0.0, 1.0);
+	float nh = clamp(dot(normal, normalize(eye + broad)), 0.0, 1.0);
+	float ambient = max(dot(normal, broad), 0.0) * pow(nh, exponent);
+	// XY and height are both weighted sums. Normalize in 3D before dividing by weight.
+	vec3 offset = vec3(field.xy * 128.0 * vec2(1.0, 1.34), field.a * 8192.0);
+	vec3 lamp = offset / max(length(offset), 0.0001);
+	nh = clamp(dot(normal, normalize(eye + lamp)), 0.0, 1.0);
+	float local = max(dot(normal, lamp), 0.0) * pow(nh, exponent);
+	return mix(ambient, local, field.z / (field.z + 0.48));
 }
+
 vec3 hot_ground_finish(vec3 lit,vec3 ink,vec3 n,sampler2D atlas,vec2 uv,vec2 pixel,float hot_indirect_share){
  if(hot_scene_light_settings.x<2.5 || hot_rc_bounds.z<=0.0 || hot_ground_bounds.z<=0.0)return lit;
  vec2 p=hot_world_fragment;
@@ -39,10 +56,10 @@ vec3 hot_ground_finish(vec3 lit,vec3 ink,vec3 n,sampler2D atlas,vec2 uv,vec2 pix
  bool worn=hot_ground_wet==4.;
  vec2 x=floor(p)*vec2(1.,1.35);
  float grit=hot_ground_hash(floor(p));
- float hollow=1.-smoothstep(.045,.29,dot(ink,vec3(.3,.59,.11)));
- float depth=.51*hot_ground_noise(x/68.)+.29*hot_ground_noise(x/22.)+.20*hot_ground_noise(x/6.)+.095*hollow+(hot_ground_wet-.68);
- float film=dry_finish ? (ice ? .76 : (worn ? .22 : .47)) : smoothstep(.32,.72,depth);
- float pool=dry_finish ? 0. : smoothstep(.757,.83,depth);
+ float hollow=hot_ground_hollow(ink);
+ vec2 water=dry_finish ? vec2(0.) : hot_ground_water(x,hollow,hot_ground_wet);
+ float film=dry_finish ? (ice ? .76 : (worn ? .22 : .47)) : water.x;
+ float pool=water.y;
  vec2 local=hot_radiance_uv(p);
  vec3 direct_energy=texture(hot_rc_direct,local).rgb;
  vec3 energy=direct_energy;
@@ -55,46 +72,54 @@ vec3 hot_ground_finish(vec3 lit,vec3 ink,vec3 n,sampler2D atlas,vec2 uv,vec2 pix
  vec3 glint=vec3(0.);
  vec3 streak_energy=vec3(0.);
  if(film>.01){
-  vec4 key=hot_key_light(p);
-  vec2 to_key=key.xy*key.z;
-  vec3 key_light=normalize(vec3(to_key*vec2(1.,1.34),hot_key_height(p)));
+  float drift=6.*tilt.x+1.7*sin(.21*p.y)+5.*(hot_ground_noise(x/6.)-.5);
   for(int i=0;i<4;i++){
-   vec4 s=hot_radiance_sector(local,vec2(float(i%2),float(i/2)));
+   vec2 tile=vec2(float(i%2),float(i/2));
+   vec4 s=hot_radiance_sector(local,tile);
    vec2 sector_direction=hot_radiance_direction(s,i);
-   float match_key=key.w*smoothstep(.42,.94,dot(sector_direction,key.xy));
-   vec3 light=normalize(mix(normalize(vec3(sector_direction,.48)),key_light,match_key));
+   vec4 field=hot_key_sector(p,tile);
+   vec3 other=s.rgb;
+   vec3 fire=hot_floor_fire(local,tile,other,field);
+   float match_key;
+   vec3 light=hot_sector_light(sector_direction,field,0.,match_key);
    float h=max(0.,dot(normal,normalize(light+view)));
-   glint+=s.rgb*pow(min(1.,h),mix(19.,44.,pool));
-   streak_energy+=s.rgb*match_key;
+   glint+=other*pow(min(1.,h),mix(19.,44.,pool))+fire;
+   if(!dry_finish)streak_energy+=fire;
+   if(!dry_finish && match_key>.001){
+    vec2 from_key=-field.xy*(128./max(field.z,.0001));
+    float lateral=(from_key.x+drift)/(3.+max(from_key.y,0.)*.096);
+    float streak=exp(-lateral*lateral-abs(from_key.y-40.)/39.)*smoothstep(4.,29.,from_key.y);
+    streak_energy+=other*match_key*streak;
+   }
   }
-  if(!dry_finish && key.w>.001){
-   vec2 from_key=-to_key;
-   float drift=6.*tilt.x+1.7*sin(.21*p.y)+5.*(hot_ground_noise(x/6.)-.5);
-   float lateral=(from_key.x+drift)/(3.+max(from_key.y,0.)*.096);
-   float streak=exp(-lateral*lateral-abs(from_key.y-40.)/39.)*smoothstep(4.,29.,from_key.y);
-   // Bound the reflected lobe by the direct energy at this pixel so walls interrupt it.
-   streak_energy=min(streak_energy,direct_energy)*streak*(.58*film+1.38*pool)*(.60+.55*grit);
-  }else{
-   streak_energy=vec3(0.);
-  }
+  streak_energy=min(streak_energy,direct_energy)*(.58*film+1.38*pool)*(.60+.55*grit);
  }
  vec3 spec=(glint*.50+energy*(.025+.10*pool))*(.69+.35*grit)*film;
  if(dry_finish){
   vec3 tint=ice ? vec3(.76,.91,1.) : vec3(1.);
   spec=tint*film*(.29*glint+.012*energy)*(.8+.2*grit);
  }
+#ifndef HOT_CAMP_GI
  if(!dry_finish && film>.01 && hot_sky.a!=0.){
   vec3 sky_dir=normalize(vec3(cos(hot_sky.a),sin(hot_sky.a),.68));
   float horizon=pow(clamp(dot(normal,normalize(view+sky_dir)),0.,1.),20.);
   float patch=hot_sky_window(p);
   spec+=hot_sky.rgb*patch*(.055*film+.15*pool+.36*film*horizon)*(.42+grit)*(1.-.28*coverage);
  }
+#endif
  // Limit reflected light on dark material so the artwork stays legible.
  spec=min(spec,vec3(.024)+lit*(dry_finish ? .48 : 1.15));
+ spec/=1.+spec*1.8;
+ if(ice){
+  // Fade the capped highlight: strong glints otherwise saturate inside the feather.
+  vec2 border=min(uv,1.-uv)/pixel;
+  float opacity=textureLod(atlas,uv,0.).a;
+  spec*=opacity*opacity*smoothstep(.5,12.,min(border.x,border.y));
+ }
  // A narrow reflected source needs headroom after the broad material lobe is capped.
  vec3 reflected=vec3(0.);
  if(!dry_finish){
   reflected=.42*streak_energy/(vec3(1.)+streak_energy);
  }
- return tone*ao+(spec/(1.+spec*1.8)+reflected)*(1.-.08*coverage);
+ return tone*ao+(spec+reflected)*(1.-.08*coverage);
 }

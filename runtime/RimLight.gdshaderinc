@@ -1,5 +1,5 @@
 uniform float hot_rim_strength : hint_range(0.0, 1.0);
-uniform bool hot_rim_grounded_legs = false;
+uniform vec2 hot_rim_foot = vec2(0.0);
 
 float hot_rim_texel(sampler2D atlas, ivec2 coord, ivec2 low, ivec2 high) {
 	if (any(lessThan(coord, low)) || any(greaterThan(coord, high))) {
@@ -93,13 +93,13 @@ vec3 hot_apply_rim(vec3 body, float final_alpha, sampler2D atlas, vec2 raw_uv, v
 		smoothstep(0.06, 0.76, toward_key);
 	float mask = edge * direction_mask * smoothstep(0.02, 0.18, power) * smoothstep(0.0, 0.055, border);
 	float ground_mask = 1.0;
-	if (hot_front_edge.y > 0.0 || hot_rim_grounded_legs) {
+	if (hot_front_edge.y > 0.0 || hot_rim_foot.y > 0.0) {
 		// Convert one atlas texel to world distance, independent of camera zoom.
 		float world_per_texel = sqrt(abs(world_det / det));
 		// The RC footprint extends past the painted base. Use its inner front band.
-		float contact_y = hot_world_foot.y + (hot_rim_grounded_legs ? 0.0 : hot_front_edge.x + 0.4 * hot_front_edge.y);
+		float contact_y = hot_world_foot.y + (hot_rim_foot.y > 0.0 ? hot_rim_foot.x : hot_front_edge.x + 0.4 * hot_front_edge.y);
 		float height_pixels = (contact_y - hot_world_fragment.y) / max(world_per_texel, 0.0001);
-		ground_mask = smoothstep(1.0, 5.0, height_pixels);
+		ground_mask = smoothstep(2.0, 6.0, height_pixels);
 	}
 	vec3 highlight = incoming * (hot_rim_strength * mask * ground_mask / (1.0 + 2.0 * power));
 	return pow(pow(max(body, vec3(0.0)), vec3(2.2)) + highlight, vec3(1.0 / 2.2));

@@ -3,6 +3,7 @@ extends RefCounted
 const ELEMENTAL := preload("ElementalFrames.gd")
 const NATIVE_FRAMES := &"hot_unbaked_frames"
 const BAKED_CELL := &"hot_baked_frame_cell"
+const BOLT_SCENE := "res://GameElements/ExterminatorFire.tscn::"
 const LINKED_MATERIAL := &"hot_unbaked_linked_material"
 const VFX_CACHE_BYTES := 64 * 1024 * 1024
 const MAX_ACTOR_CACHE_BYTES := 128 * 1024 * 1024
@@ -47,6 +48,8 @@ class DisplayTrack extends Node:
 	var source_layout := Vector4.ZERO
 	var actor_track := false
 	var controller_driven := false
+	var bolt := false
+	var cooling := false
 	var pixel_track := false
 	var original_frames: SpriteFrames
 	var previous_frame: Texture2D
@@ -82,7 +85,21 @@ class DisplayTrack extends Node:
 			return
 		var indices: Array = clip.indices[sprite.frame]
 		var progress := sprite.frame_progress
-		if controller_driven and not sprite.is_playing() and delta > 0.0:
+		if bolt:
+			# The projectile controller wraps its 31 integer keys before despawn.
+			# Keep native timing and hit detection; only the displayed atlas continues.
+			if pose_animation != sprite.animation:
+				cooling = false
+			elif pose_frame >= 27 and sprite.frame < 9:
+				cooling = true
+			if pose_animation != sprite.animation or pose_frame != sprite.frame:
+				pose_seconds = 0.0
+				pose_animation = sprite.animation
+				pose_frame = sprite.frame
+			else:
+				pose_seconds += delta
+			progress = maxf(progress,pose_seconds * original_frames.get_animation_speed(sprite.animation))
+		elif controller_driven and not sprite.is_playing() and delta > 0.0:
 			# Halls of Torment's actor controller sets integer keys directly.
 			if pose_animation != sprite.animation or pose_frame != sprite.frame:
 				pose_advancing = pose_animation == sprite.animation and pose_frame != sprite.frame
@@ -97,6 +114,7 @@ class DisplayTrack extends Node:
 		var sample := mini(floori(progress * indices.size()), indices.size() - 1)
 		last_key = -1
 		var index := int(indices[sample])
+		if bolt and cooling:index = mini(61 + sprite.frame * 2 + sample,74)
 		# Compact actor atlases only contain generated samples. The native
 		# sprite, normal and material mask share the original atlas UVs.
 		if actor_track and index == -1:
@@ -235,8 +253,12 @@ static func prepare(directory: String) -> bool:
 	# streaming cache so rotating projectile directions cannot evict them.
 	var start := Time.get_ticks_usec()
 	for path: String in _resources:
-		for id: String in _resources[path].values():
+		for animation: String in _resources[path]:
+			var id: String = _resources[path][animation]
 			var clip: Dictionary = _clips[id]
+			if path.begins_with(BOLT_SCENE):
+				clip.pages = ["exterminator/"+animation+".png"]
+				clip.capacity = 75
 			if not clip.get("flow_replacement",false) and not "ExterminatorFire.tscn" in path:
 				continue
 			for field in ["pages","auxiliary_pages","emission_pages","material_pages"]:
@@ -345,6 +367,25 @@ static func _actor_record(sprite: AnimatedSprite2D) -> Dictionary:
 	return {}
 
 
+static func stride_ids(sprite: AnimatedSprite2D) -> Dictionary:
+	if sprite.has_meta(&"hot_stride_ids"):return sprite.get_meta(&"hot_stride_ids")
+	if "shadow" in sprite.name.to_lower():return {}
+	var native := sprite.get_meta(NATIVE_FRAMES,sprite.sprite_frames) as SpriteFrames
+	if native == null:return {}
+	if "/character_skins/" in native.resource_path:
+		var skin := native.resource_path.get_file().get_basename().replace("_support","").replace("_basecolor","")
+		for path: String in _actor_resources:
+			if path.get_file().get_basename().replace("_basecolor","")==skin:
+				return _actor_resources[path].animations
+	for animation in native.get_animation_names():
+		if native.get_frame_count(animation)==0:continue
+		var frame := native.get_frame_texture(animation,0)
+		while frame is AtlasTexture:frame = frame.atlas
+		if frame != null and _actor_resources.has(frame.resource_path):
+			return _actor_resources[frame.resource_path].animations
+	return {}
+
+
 static func _actor_atlas(frame: Texture2D, normal: String) -> Dictionary:
 	while frame is AtlasTexture:
 		frame = (frame as AtlasTexture).atlas
@@ -360,6 +401,7 @@ static func _apply_batch(sprite: AnimatedSprite2D, record := {}) -> void:
 	var source := sprite.sprite_frames
 	var is_actor := not record.is_empty()
 	var tracks: Dictionary = record.animations if is_actor else _resources.get(source.resource_path, {})
+	if is_actor:sprite.set_meta(&"hot_stride_ids",tracks)
 	var library := _actor_clips if is_actor else _clips
 	if tracks.is_empty():
 		return
@@ -367,6 +409,7 @@ static func _apply_batch(sprite: AnimatedSprite2D, record := {}) -> void:
 	var playback := DisplayTrack.new()
 	playback.name = &"BakedActorDisplay" if is_actor else &"BakedVfxDisplay"
 	playback.actor_track = is_actor
+	playback.bolt = source.resource_path.begins_with(BOLT_SCENE)
 	playback.controller_driven = is_actor or source.resource_path == "res://Sprites/monster/raven/raven_basecolor.tres"
 	if sprite.has_meta(LINKED_MATERIAL):
 		var binding: Array = sprite.get_meta(LINKED_MATERIAL)
@@ -375,7 +418,7 @@ static func _apply_batch(sprite: AnimatedSprite2D, record := {}) -> void:
 		playback.source_map = binding[2]
 	var shaded := sprite.material as ShaderMaterial
 	playback.pixel_track = shaded != null and shaded.shader != null and shaded.shader.get_meta(&"hot_pixel_bound", false)
-	playback.original_frames = source if playback.controller_driven or playback.pixel_track else null
+	playback.original_frames = source if playback.controller_driven or playback.pixel_track or playback.bolt else null
 	var packed_mask := shaded.get_shader_parameter(&"hot_material_mask") as Texture2D if shaded != null else null
 	if playback.pixel_track:
 		playback.source_surface = packed_mask

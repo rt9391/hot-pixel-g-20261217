@@ -36,6 +36,7 @@ class Source:
 	var kind := Kind.SCENE
 	var phase_fade := false
 	var use_material_emission := false
+	var airborne_fire := false
 	var _burn_alpha := 0.0
 	var _last_sample := -1.0
 
@@ -158,6 +159,7 @@ static func for_node(node: Node) -> Source:
 		var bolt := node.get_node_or_null("RayMover/Sprite2D") as AnimatedSprite2D
 		var flame := _combat_source(bolt, [Color(1.0, 0.58, 0.22), 29.0, 1.08, 65.0, 0.0], Kind.PROJECTILE)
 		if flame != null:
+			flame.airborne_fire = true
 			flame.use_material_emission = true
 			flame.mask_gain = 0.82
 		return flame

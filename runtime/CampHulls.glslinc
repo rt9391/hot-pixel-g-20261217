@@ -1,0 +1,376 @@
+#define CAMP_VOLUME
+layout(set=0,binding=6,std430) readonly buffer Camp {
+	vec4 sky;
+	vec4 grid;
+#ifdef BATTLE_VOLUME
+	uvec2 fire_mask;
+	float ledge_height;
+	float reserved;
+#else
+	vec4 fire;
+#endif
+	vec4 counts;
+#ifdef BATTLE_VOLUME
+	vec4 pose[512];
+	vec4 sizes[512]; // scale, previous column offset, pose blend, enemy flag
+	vec4 lamps[64];
+	vec4 lamp_color[64];
+	uint bins[10752];
+#else
+	vec4 pose[16];
+	vec4 lamps[16];
+#endif
+	uint columns[];
+};
+
+#ifdef BATTLE_VOLUME
+layout(set=0,binding=7,rgba16f) writeonly uniform image2D fire_reflection;
+
+// Test only the part of the ray below the stone lip. The footprint itself
+// receives light on its top; skip it until the ray reaches open ground.
+float ledge_visibility(vec2 p,vec2 delta,float height) {
+	vec2 start = (p-grid.xy)/grid.z;
+	vec2 span = delta/grid.z*min(1.,ledge_height/height);
+	vec2 size = vec2(textureSize(upper_cascade,0));
+	bool on_top = textureLod(upper_cascade,start/size,0.).a>.5;
+	float peak = 0.;
+	int steps = max(1,int(ceil(length(span)*2.)));
+	for (int i=1;i<=steps;i++) {
+		vec2 uv = (start+span*(float(i)/float(steps)))/size;
+		if (any(lessThan(uv,vec2(0.))) || any(greaterThan(uv,vec2(1.)))) break;
+		float stone = textureLod(upper_cascade,uv,0.).a;
+		on_top = on_top && stone>.02;
+		if (!on_top) peak = max(peak,stone);
+		if (peak>=.98) return 0.;
+	}
+	return 1.-peak;
+}
+
+bool local_shadows() {
+	return (counts.x>0. || ledge_height>0.) && counts.w>0.;
+}
+
+bool has_fire() {
+	return (fire_mask.x|fire_mask.y)!=0u;
+}
+
+bool reflects_fire(int id) {
+	return (fire_mask[id/32] & (1u<<uint(id%32)))!=0u;
+}
+
+// Orthographic view: the existing ground metric stretches Y by 1.34.
+// Airborne sprite centres are projected already; burn emitters sit at the feet.
+float fire_specular(int id,vec2 p) {
+	const float y = 1./1.34;
+	const float z = sqrt(1.-y*y);
+	vec3 light = lamps[id].xyz-vec3(p,0.);
+	if (lamp_color[id].w<0. || lamps[id].w<0.) light.y += z*light.z;
+	light.y /= y;
+	vec3 halfway = normalize(normalize(light)+vec3(0.,z,y));
+	return pow(clamp(halfway.z,0.,1.),44.);
+}
+#endif
+
+// Each two-pixel column holds 32 height samples in south-facing body space.
+// Keep enemy and player visibility independent until after filtering.
+vec2 visibility(vec2 p, vec2 delta, float height) {
+	vec2 visible = vec2(1.);
+	float length_xy = max(length(delta),0.001);
+	vec2 dir = delta/length_xy;
+	float rise = height/length_xy;
+#ifdef BATTLE_VOLUME
+	if (ledge_height>0.) visible.x = ledge_visibility(p,delta,height);
+	if (counts.x==0.) return visible;
+	ivec2 bin = clamp(ivec2((p-grid.xy)/(grid.z*16.)),ivec2(0),ivec2(13,11));
+	int start = (bin.x+14*bin.y)*64;
+	length_xy = min(length_xy,96.);
+	for (int j=1;j<=int(bins[start]);++j) {
+		int i = int(bins[start+j]);
+		int channel = sizes[i].w > 0.5 ? 0 : 1;
+		if (visible[channel]<=0.) continue;
+		float scale = sizes[i].x;
+#else
+	for (int i=0;i<int(counts.x);++i) {
+		float scale = 1.;
+#endif
+		vec4 body = pose[i];
+		vec2 rel = p-body.xy;
+		float mid = -dot(rel,dir);
+		float side = abs(dot(rel,vec2(-dir.y,dir.x)));
+		float radius = 40.*scale;
+		if (side>radius || mid< -radius || mid>length_xy+radius) continue;
+#ifdef BATTLE_VOLUME
+		// A carried light starts above its owner, not inside the torso.
+		if (height<112. && distance(body.xy,p+delta)<6.) continue;
+#endif
+		float c = cos(body.z), s = sin(body.z);
+		mat2 inverse_yaw = mat2(c,-s,s,c);
+		float first = max(0.5,mid-radius);
+		float last = min(length_xy,mid+radius);
+		float step_size = 1.55*scale/max(1.0,rise);
+#ifdef BATTLE_VOLUME
+		vec2 hit = vec2(0.);
+#endif
+		for (float t=first;t<last && t*rise<64.0*scale;t+=step_size) {
+			vec2 local = inverse_yaw*(rel+dir*t)/scale;
+			ivec2 cell = ivec2(floor(local*0.5+16.0));
+			if (!inside(cell,ivec2(32))) continue;
+			int index = cell.y*32+cell.x;
+			uint bit = 1u<<uint(t*rise*0.5/scale);
+			bool occupied = (columns[int(body.w)+index] & bit)!=0u;
+#ifdef BATTLE_VOLUME
+			// Interpolate the two whole-ray hits, not individual voxel samples.
+			if (occupied) hit.y = 1.;
+			if (sizes[i].z<1. && (columns[int(sizes[i].y)+index]&bit)!=0u) hit.x = 1.;
+			if (hit.y>0. && (sizes[i].z>=1. || hit.x>0.)) break;
+#else
+			if (occupied) return vec2(0.);
+#endif
+		}
+#ifdef BATTLE_VOLUME
+		visible[channel] *= 1.-mix(hit.x,hit.y,sizes[i].z);
+#endif
+	}
+	return visible;
+}
+
+#ifdef BATTLE_VOLUME
+ivec2 lamp_tile(int slot) {
+	return ivec2(slot%6,slot/6)*textureSize(wall_map,0);
+}
+
+// Match the skirt test in RadianceSplat, including fractional wall coverage.
+float skirt_visibility(vec2 origin,vec2 delta) {
+	ivec2 limit = textureSize(wall_map,0)-1;
+	ivec2 cell = ivec2(floor(origin+.0001));
+	float wall = texelFetch(wall_map,clamp(cell,ivec2(0),limit),0).a;
+	bool skip = wall>.5 && wall<.98;
+	int steps = clamp(int(ceil(length(delta)-.0001)),1,12);
+	float visibility = 1., peak = 0.;
+	for (int j=1;j<=steps;j++) {
+		cell = ivec2(floor(origin+delta*(float(j)/float(steps))+.0001));
+		wall = texelFetch(wall_map,clamp(cell,ivec2(0),limit),0).a;
+		if (wall>=.98) return 0.;
+		if (wall<=.02) {
+			skip = false;
+			peak = 0.;
+		} else if (!skip && wall>peak) {
+			visibility *= (1.-wall)/max(1.-peak,.02);
+			peak = wall;
+		}
+	}
+	return visibility;
+}
+
+// Only sprite masks still use a footprint estimate. The combined radiance
+// always comes from the actual projected emission texture.
+float lamp_profile(int i,vec2 p) {
+	float radius = lamp_color[i].w;
+	vec2 delta = p-lamps[i].xy;
+	float r2 = dot(delta,delta)/(radius*radius);
+	if (radius<0.) return 1.-smoothstep(0.,.25,r2);
+	float spread = max(grid.w,1.);
+	float core = 1.-smoothstep(.55,1.,r2);
+	float skirt = spread>1.01 ? 1.-smoothstep(.12,1.,r2/(spread*spread)) : 0.;
+	if (skirt>0. && core<1.) skirt *= skirt_visibility((lamps[i].xy-grid.xy)/grid.z,delta/grid.z);
+	if (lamps[i].w<0.) return .358*mix(.40*skirt,1.,core);
+	float density = .18+.63/max(2.*radius/grid.z,1.);
+	return density*mix(skirt,1.22,core);
+}
+
+// Each invocation only accesses its own column. No atomics or cross-thread
+// barriers are required, and a dense fight still traces each ray once.
+shared vec4 lamp_energy[16][64];
+
+// Slot zero stores a single owner inline or two 8-bit masks selecting
+// nonempty RGBA packets. Both integers are exact in half precision.
+vec4 emission_owners(ivec2 cell) {
+	vec3 rgb = texelFetch(emission_map,cell,0).rgb;
+	float peak = emission_peak(rgb);
+	if (peak<=0.) return vec4(0.);
+	vec2 p = grid.xy+(vec2(cell)+.5)*grid.z;
+	vec3 predicted = vec3(0.);
+	int mask = 0;
+	int count = 0;
+	int owner = 0;
+	for (int i=0;i<int(counts.y);i++) {
+		vec3 flux = lamp_color[i].rgb*abs(lamps[i].w)*lamp_profile(i,p);
+		if (dot(flux,rgb)<=0.) continue;
+		int packet = i/4;
+		if ((mask & (1<<packet))==0) lamp_energy[packet][gl_LocalInvocationIndex] = vec4(0.);
+		mask |= 1<<packet;
+		lamp_energy[packet][gl_LocalInvocationIndex][i%4] = emission_peak(flux);
+		predicted += flux;
+		owner = i;
+		count++;
+	}
+	if (count<=1) return vec4(0.,0.,float(owner),count==1 ? peak : 0.);
+	float scale = peak/emission_peak(predicted);
+	for (int bits=mask;bits!=0;bits&=bits-1) {
+		int i = findLSB(bits);
+		imageStore(target_image,cell+lamp_tile(i+1),lamp_energy[i][gl_LocalInvocationIndex]*scale);
+	}
+	return vec4(mask&255,mask>>8,0.,0.);
+}
+
+int packet_count() {
+	return (local_shadows() || has_fire()) && counts.y>1. ? (int(counts.y)+3)/4 : 0;
+}
+
+void collect_emission(ivec2 cell,float weight) {
+	vec4 owners = imageLoad(reflected_image,cell);
+	if (owners.w>0.) {
+		int id = int(owners.z);
+		lamp_energy[id/4][gl_LocalInvocationIndex][id%4] += weight*owners.w;
+		return;
+	}
+	int mask = int(owners.x) | (int(owners.y)<<8);
+	for (;mask!=0;mask&=mask-1) {
+		int i = findLSB(mask);
+		lamp_energy[i][gl_LocalInvocationIndex] += weight*imageLoad(reflected_image,cell+lamp_tile(i+1));
+	}
+}
+
+// Tile 0 is the sky; tiles 1..64 each belong to one lamp. RG and BA
+// are two separate subpixel rays, each storing enemy and player visibility.
+vec4 battle_mask(ivec2 point) {
+	ivec2 size = textureSize(wall_map,0);
+	ivec2 tile = point/size;
+	int id = tile.x+8*tile.y;
+	if (id>int(counts.y) || (counts.x==0. && ledge_height<=0.)) return vec4(1.);
+	vec2 p = grid.xy+(vec2(point%size)+.5)*grid.z;
+	vec2 d = vec2(grid.z*.25);
+	vec3 ray;
+	vec2 shift;
+	if (id==0) {
+		if (counts.z==0.) return vec4(1.);
+		ray = vec3(vec2(cos(sky.a),sin(sky.a))*64.,112.);
+		shift = vec2(0.);
+	} else {
+		if (counts.w==0.) return vec4(1.);
+		ray = lamps[id-1].xyz-vec3(p,0.);
+		shift = d;
+	}
+	return vec4(visibility(p+d,ray.xy-shift,ray.z),visibility(p-d,ray.xy+shift,ray.z));
+}
+
+float soft_visibility(vec2 cell,int id) {
+	vec2 size = vec2(textureSize(wall_map,0));
+	vec2 origin = vec2(id%8,id/8)*size;
+	vec2 texel = 1./vec2(textureSize(emission_map,0));
+	vec4 center = texelFetch(emission_map,ivec2(origin+cell),0);
+	// Bilinear taps reproduce [1 4 6 4 1]/16 on each axis without crossing a tile.
+	vec2 soft = vec2(0.);
+	for (int y=-1;y<=1;y++) {
+		for (int x=-1;x<=1;x++) {
+			vec2 q = clamp(cell+vec2(x,y)*1.2,vec2(.5),size-.5);
+			float w = (x==0 ? 6. : 5.)*(y==0 ? 6. : 5.)/256.;
+			soft += w*textureLod(emission_map,(origin+q)*texel,0.).rb;
+		}
+	}
+	return .5*dot(soft,center.ga);
+}
+#else
+float coverage(vec2 p,vec3 ray) {
+	vec2 d = vec2(grid.z*0.25);
+	return 0.25*(visibility(p+d,ray.xy,ray.z).x+visibility(p-d,ray.xy,ray.z).x
+		+visibility(p+vec2(d.x,-d.y),ray.xy,ray.z).x+visibility(p+vec2(-d.x,d.y),ray.xy,ray.z).x);
+}
+#endif
+
+vec4 camp_sector(ivec2 point,ivec2 extent,vec2 phase) {
+	ivec2 tile = point/(extent/2);
+	vec2 cell = vec2(point%(extent/2))+0.5;
+	vec2 p = grid.xy+cell*grid.z;
+	vec2 probe = clamp((cell+phase)*0.5,vec2(0.5),vec2(extent/4)-0.5);
+	vec2 uv = (probe+vec2(tile*(extent/4)))/vec2(extent/2);
+#ifdef BATTLE_VOLUME
+	vec4 flame = vec4(0.);
+	vec2 atlas_size = vec2(textureSize(upper_cascade,0));
+	uv *= vec2(extent/2)/atlas_size;
+#else
+	vec4 flame = textureLod(emission_map,uv,0.0);
+#endif
+	vec4 other = textureLod(upper_cascade,uv,0.0);
+	float middle = (float(tile.x+tile.y*2)+0.5)*TAU*0.25;
+	vec2 axis = vec2(cos(middle),sin(middle));
+#ifndef BATTLE_VOLUME
+	if (counts.w>0.0 && fire.w>0.0 && emission_peak(flame.rgb)>0.0001)
+		flame *= coverage(p,vec3(fire.xy-p,fire.z));
+#endif
+#ifdef BATTLE_VOLUME
+	vec3 fire_light = vec3(0.), specular = vec3(0.);
+	if ((local_shadows() || has_fire()) && counts.y>0. && emission_peak(other.rgb)>0.) {
+		if (counts.y==1.) {
+			if (local_shadows()) other *= soft_visibility(cell,1);
+			if (reflects_fire(0)) {
+				fire_light = other.rgb;
+				specular = fire_light*fire_specular(0,p);
+			}
+		} else {
+			vec3 sum = vec3(0.), blocked = vec3(0.);
+			for (int i=0;i<int(counts.y);i+=4) {
+				vec2 offset = vec2(lamp_tile(1+i/4))/atlas_size;
+				vec4 packet = textureLod(upper_cascade,uv+offset,0.);
+				for (int lane=0;lane<4;lane++) {
+					int id = i+lane;
+					if (id>=int(counts.y) || packet[lane]<=0.) continue;
+					vec3 color = lamp_color[id].rgb;
+					vec3 share = packet[lane]*color/max(emission_peak(color),1e-8);
+					sum += share;
+					float visible = local_shadows() ? soft_visibility(cell,id+1) : 1.;
+					blocked += share*(1.-visible);
+					if (reflects_fire(id)) {
+						fire_light += share*visible;
+						specular += share*visible*fire_specular(id,p);
+					}
+				}
+			}
+			float before = dot(other.rgb,DIRECTION_LUMA);
+			vec3 scale = other.rgb/max(sum,vec3(1e-12));
+			fire_light *= scale;
+			specular *= scale;
+			other.rgb *= 1.-clamp(blocked/max(sum,vec3(1e-12)),0.,1.);
+			if (before>0.) other.a *= dot(other.rgb,DIRECTION_LUMA)/before;
+		}
+	}
+#else
+	if (counts.w>0.0 && emission_peak(other.rgb)>0.0001) {
+		vec3 sum = vec3(0.), blocked = vec3(0.);
+		for (int i=0;i<int(counts.y);++i) {
+			vec3 ray = lamps[i].xyz-vec3(p,0.);
+			float w = smoothstep(0.45,0.85,dot(ray.xy,axis)/max(0.01,length(ray.xy)))
+				* lamps[i].w/dot(ray,ray);
+			if (w<=0.0) continue;
+			vec3 share = vec3(w);
+			float lit = coverage(p,ray);
+			sum += share;
+			blocked += share*(1.-lit);
+		}
+		float before = dot(other.rgb,DIRECTION_LUMA);
+		other.rgb *= 1.-blocked/max(sum,vec3(1e-12));
+		if (before>0.) other.a *= dot(other.rgb,DIRECTION_LUMA)/before;
+	}
+#endif
+	vec4 result = flame+other;
+	float offset = mod(sky.a-middle+TAU*0.5,TAU)-TAU*0.5;
+	float weight = 1.0-smoothstep(0.60,TAU*0.25-0.60,abs(offset));
+	if (weight>0.0) {
+		float open_sky = smoothstep(-.85,1.25,sin(dot(p,vec2(.012,.007)))+.62*cos(dot(p,vec2(.005,-.019))));
+#ifdef BATTLE_VOLUME
+		float visible = soft_visibility(cell,0);
+		float opening = .94+1.02*open_sky;
+#else
+		vec2 toward = vec2(cos(sky.a),sin(sky.a));
+		float visible = counts.z>0.0 ? coverage(p,vec3(toward*64.,112.)) : 1.0;
+		float opening = .54+1.38*open_sky;
+#endif
+		vec3 ink = sky.rgb*(4.*weight*visible*opening*.56);
+		result += vec4(ink,clamp(offset,-.58,.58)*dot(ink,DIRECTION_LUMA));
+	}
+#ifdef BATTLE_VOLUME
+	imageStore(fire_reflection,point,vec4(specular,0.));
+	imageStore(fire_reflection,point+ivec2(0,extent.y),vec4(fire_light,0.));
+#endif
+	return result;
+}

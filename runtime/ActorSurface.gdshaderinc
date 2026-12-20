@@ -66,14 +66,16 @@ vec3 hot_actor_color(vec3 original, vec3 albedo, vec3 sprite_normal, vec3 proper
 	vec3 specular = vec3(0.0);
 #ifdef HOT_ACTOR_MATERIAL
 	float roughness = properties.g;
-	float metal_mask = properties.b;
-	float gloss = mix(0.014, 0.36, metal_mask) * (1.0 - 0.42 * roughness) * hot_material_highlight * properties.r;
-	float exponent = mix(48.0, 5.0, roughness);
+	// Pixel filtering and interpolated frames can mix metal into neighboring cloth.
+	float metal_mask = smoothstep(0.40, 0.90, properties.b);
+	float dielectric = 0.009 * (1.0 - smoothstep(0.60, 0.86, roughness));
+	float gloss = mix(dielectric, 0.24, metal_mask) * hot_material_highlight * properties.r;
+	float exponent = mix(30.0, 88.0, metal_mask) * (1.0 - 0.65 * roughness);
 	float value = max(albedo.r, max(albedo.g, albedo.b));
 	vec3 paint_tint = clamp(albedo / max(value, 0.15), vec3(0.0), vec3(1.0));
-	vec3 highlight_tint = mix(vec3(1.0), paint_tint, 0.20 * metal_mask);
+	vec3 highlight_tint = mix(vec3(1.0), paint_tint, 0.65 * metal_mask);
 #else
-	float gloss = hot_scenery_receiver ? 0.055 : 0.025;
+	float gloss = hot_scenery_receiver ? 0.055 : 0.004;
 	float exponent = 17.0;
 	vec3 highlight_tint = vec3(1.0);
 #endif
@@ -84,12 +86,19 @@ vec3 hot_actor_color(vec3 original, vec3 albedo, vec3 sprite_normal, vec3 proper
 		}
 		vec2 receiver = hot_rc_receiver_position();
 		vec2 rc_uv = hot_radiance_uv(receiver);
-		vec4 key = hot_key_light(receiver);
+		vec4 moments[4];
+		vec4 total = vec4(0.0);
+		for (int i=0;i<4;i++) {
+			moments[i] = hot_key_sector(receiver,vec2(float(i%2),float(i/2)));
+			total += moments[i];
+		}
+		vec4 key = hot_key_light(total);
 		vec2 to_key = key.xy * key.z;
-		vec3 key_vector = vec3(to_key * vec2(1.0, 1.34), hot_key_height(receiver) - height);
+		vec3 key_vector = vec3(to_key * vec2(1.0, 1.34), hot_key_height(total) - height);
 		vec3 key_direction = key_vector / max(length(key_vector), 0.01);
 		vec3 diffuse_rc = vec3(0.0);
 		vec3 specular_rc = vec3(0.0);
+		vec2 sky_axis = vec2(cos(hot_sky.a),sin(hot_sky.a));
 		float directional_contrast = hot_swordsman_receiver ? 1.75 : 2.15;
 		for (int quadrant = 0; quadrant < 4; quadrant++) {
 			vec2 tile = vec2(float(quadrant % 2), float(quadrant / 2));
@@ -101,9 +110,41 @@ vec3 hot_actor_color(vec3 original, vec3 albedo, vec3 sprite_normal, vec3 proper
 			float facing = max(dot(normal, direction), 0.0);
 			// Hold the flat response steady while giving tilted surfaces more contrast.
 			float flat_response = mix(max(direction.z, 0.0), 0.43, match_key * 0.35);
-			diffuse_rc += radiance * clamp(0.90 + (facing - flat_response) * directional_contrast, 0.19, 1.85);
-			float nh = max(dot(normal, normalize(eye + direction)), 0.0);
-			specular_rc += radiance * highlight_tint * (2.0 * facing * gloss * pow(nh, exponent));
+			float response = clamp(0.90 + (facing - flat_response) * directional_contrast, 0.19, 1.85);
+			if (elevated && !hot_scenery_receiver) {
+				// A broad sky illuminates more of a curved body than a point source.
+				float skylit = max(0.,dot(sector_direction,sky_axis));
+				response += max(0.,.72-response)*skylit*(1.-match_key);
+				// A raised surface can see past its own shadow on the contact plane.
+				float share = smoothstep(.40,.83,skylit)*smoothstep(1.,15.,height)
+					*(1.-smoothstep(.02,.2,match_key));
+				if (share > 0.) {
+					vec2 reach = sky_axis * clamp(height*.64,12.,32.) / hot_rc_bounds.zw;
+					vec3 front = hot_radiance_sector(rc_uv+reach,tile).rgb*.25;
+					radiance += clamp(front-radiance,vec3(0.),hot_sky.rgb*.6)*share;
+				}
+			}
+			diffuse_rc += radiance * response;
+#ifdef HOT_GROUND_SURFACE
+			if (hot_ground_wet >= 0.0) {
+				vec4 field = moments[quadrant];
+				vec3 other = sector.rgb;
+				vec3 fire = hot_floor_fire(rc_uv,tile,other,field);
+				float floor_spec = hot_floor_specular(normal, sector_direction, field, exponent);
+				vec3 spec = .25*(other*floor_spec + fire);
+				specular_rc += spec * highlight_tint * (2.0 * gloss);
+				continue;
+			}
+#endif
+			float spec_weight;
+			vec3 light = hot_sector_light(sector_direction,moments[quadrant],height,spec_weight);
+			float nh = clamp(dot(normal, normalize(eye + light)), 0.0, 1.0);
+			float spec_facing = max(dot(normal,light),0.0);
+#ifdef HOT_ACTOR_MATERIAL
+			// Broad sky sectors contribute less glint than a localized source.
+			spec_facing *= mix(0.32, 1.0, spec_weight);
+#endif
+			specular_rc += radiance * highlight_tint * (2.0 * spec_facing * gloss * pow(nh, exponent));
 		}
 		vec3 incident = texture(hot_rc_direct, rc_uv).rgb;
 		vec3 bounced = max(texture(hot_rc_texture, rc_uv).rgb - incident, vec3(0.0));
@@ -122,9 +163,6 @@ vec3 hot_actor_color(vec3 original, vec3 albedo, vec3 sprite_normal, vec3 proper
 		// tilt otherwise adds a second, displaced highlight from player fill.
 		specular_rc = vec3(0.0);
 #endif
-		if (hot_swordsman_receiver) {
-			diffuse_rc += vec3(0.10);
-		}
 		return hot_radiance_color(original, albedo, rc_uv, diffuse_rc, bounced,
 			specular_rc / (1.0 + length(specular_rc)), normal, hot_scenery_receiver ? 0.72 : 0.0, height, indirect_share);
 	}

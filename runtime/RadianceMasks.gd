@@ -124,14 +124,13 @@ func _paint_hit_proxy(source: CanvasItem, parent: SubViewport, transform: Transf
 	_paint_proxy(source, parent, transform, Color.WHITE, false, null, mask_shader, gain, texture, false)
 
 
-func _paint_proxy(source: CanvasItem, parent: SubViewport, transform: Transform2D, color: Color,
-		blocker: bool, authored_texture: Texture2D, mask_shader: Shader, material_gain: float,
-		frame: Texture2D, stroke: bool) -> bool:
+func sync_shape(source: CanvasItem, parent: Node, transform: Transform2D, blocker := false,
+		authored_texture: Texture2D = null, frame: Texture2D = null, mask_shader: Shader = null) -> Node2D:
 	var id := source.get_instance_id()
 	var proxy: Node2D = _active.get(id)
 	if source is Line2D:
 		if source.get_point_count() < 2 or source.width <= 0.0:
-			return false
+			return null
 		if proxy == null:
 			proxy = _create(Line2D.new(), parent, blocker)
 		var line := proxy as Line2D
@@ -147,7 +146,7 @@ func _paint_proxy(source: CanvasItem, parent: SubViewport, transform: Transform2
 		line.gradient = source.gradient
 	elif source is Polygon2D:
 		if source.polygon.size() < 3:
-			return false
+			return null
 		if proxy == null:
 			proxy = _create(Polygon2D.new(), parent, blocker)
 		var polygon := proxy as Polygon2D
@@ -162,7 +161,7 @@ func _paint_proxy(source: CanvasItem, parent: SubViewport, transform: Transform2
 	else:
 		var texture := frame if frame != null else _texture(source, authored_texture)
 		if texture == null:
-			return false
+			return null
 		if proxy == null:
 			proxy = _create(Sprite2D.new(), parent, blocker)
 			if mask_shader != null and mask_shader.has_meta(&"hot_area_emitter"):
@@ -193,6 +192,17 @@ func _paint_proxy(source: CanvasItem, parent: SubViewport, transform: Transform2
 				if source.region_enabled:
 					sprite.region_rect = source.region_rect
 	proxy.transform = transform
+	_active[id] = proxy
+	_seen[id] = true
+	return proxy
+
+
+func _paint_proxy(source: CanvasItem, parent: SubViewport, transform: Transform2D, color: Color,
+		blocker: bool, authored_texture: Texture2D, mask_shader: Shader, material_gain: float,
+		frame: Texture2D, stroke: bool) -> bool:
+	var proxy := sync_shape(source, parent, transform, blocker, authored_texture, frame, mask_shader)
+	if proxy == null:
+		return false
 	var material := proxy.material as ShaderMaterial
 	if mask_shader != null:
 		_copy_emissive_material(source, proxy, material, mask_shader, material_gain)
@@ -212,8 +222,6 @@ func _paint_proxy(source: CanvasItem, parent: SubViewport, transform: Transform2
 		material.set_shader_parameter(&"radiance", Vector3(color.r, color.g, color.b))
 	if stroke:
 		material.set_shader_parameter(&"hot_stroke_center", transform.origin)
-	_active[id] = proxy
-	_seen[id] = true
 	return true
 
 
@@ -268,7 +276,7 @@ func _set_mask_parameter(material: ShaderMaterial, cache: Dictionary, name: Stri
 		material.set_shader_parameter(name, value)
 
 
-func _create(proxy: Node2D, parent: SubViewport, blocker: bool) -> Node2D:
+func _create(proxy: Node2D, parent: Node, blocker: bool) -> Node2D:
 	var material := ShaderMaterial.new()
 	material.shader = SHADER
 	material.set_shader_parameter(&"blocker", blocker)

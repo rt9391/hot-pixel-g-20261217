@@ -2,7 +2,8 @@
 param(
     [string] $GameDirectory,
     [string] $GameExecutable,
-    [switch] $CheckOnly
+    [switch] $CheckOnly,
+    [switch] $Snapshot
 )
 
 $ErrorActionPreference = 'Stop'
@@ -71,6 +72,14 @@ $runtime = Join-Path $PSScriptRoot 'runtime'
 $required = @('GlobalPlay.gd', 'Trace.gdshaderinc', 'RadianceCascades.comp', 'FloorAlbedo.gd', 'ElementalFrames.gd', 'baked\elemental\catalog.json',
     'baked\library\catalog.json', 'PixelGrid.gdshaderinc', 'PixelViewport.gd', 'FireWallFrames.gd', 'actor_strides\catalog.json')
 $required += @('BrazierFlame.gd','baked\elemental\brazier.png')
+$required += @('GroundReflections.gd','GroundMirror.gdshader','ReflectionCover.gdshaderinc','GroundWetness.gdshaderinc')
+$required += @('CampHulls.gd','CampHulls.bin','CampHulls.json','CampHulls.glslinc','BattleHulls.bin','BattleHulls.json')
+foreach ($direction in 'E','N','NE','NEE','NNE','S','SE','SEE','SSE') {
+    $required += "baked\library\exterminator\bolt_$direction.png"
+}
+if ($Snapshot -and -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'runtime_snapshot\GiSnapshot.gd') -PathType Leaf)) {
+    throw 'Missing snapshot tool: runtime_snapshot\GiSnapshot.gd'
+}
 $required += @('WorldLights.gd','RadianceCascades.gd','RadianceMasks.gd','RadianceHitBatch.gd','ShotLight.gd','GroundStamp.gdshader','LightMoment.gdshader','WorldResolve.gdshader','GroundSurface.gdshaderinc','AirField.gd','AirStamp.gdshader','AirResolve.gdshader','LightningCore.gdshaderinc')
 foreach ($name in 'purple','basilisk','frost') {
     $required += "baked\elemental\$name-color.png","baked\elemental\$name-emission.png"
@@ -108,6 +117,9 @@ $start.FileName = $launchExe
 $start.WorkingDirectory = $game
 $start.UseShellExecute = $false
 $start.Arguments = '--path "{0}" --main-pack "{1}" --script "{2}" --log-file "{3}" -- --hot-lighting-pack-sha256={4}' -f $game, $pack.FullName, $entryScript, $logFile, $fingerprint
+if ($Snapshot) {
+    $start.Arguments += ' --hot-snapshot-dir="{0}"' -f (Join-Path $game 'gi_snapshots')
+}
 try {
     $process = [System.Diagnostics.Process]::Start($start)
 } catch {

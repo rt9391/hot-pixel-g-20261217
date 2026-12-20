@@ -34,13 +34,13 @@ const MAX_CASTERS := 640
 const HEIGHT_CELL := 3.0
 const LIGHT_CELL := 6.0
 const MARGIN := 84.0
-const AMBIENT := 0.52
 const BOUNCE_GAIN := 2.1
 const EMITTER_SHADER := "res://Shaders/FireStream.gdshader"
 const NATIVE_SCENE_LIGHT_MASK := 1
 const NATIVE_SWORDSMAN_LIGHT_MASK := 2
 const CAMP_SCENE := "res://Environments/OverWorld/Overworld.tscn"
 const CAVERN_SCENE := "res://world.tscn"
+const CAMP_HULLS := preload("CampHulls.gd")
 const CAVERN_KEY_TORCH := NodePath("floor/floor_patch_NW/deco/pillars/PillarTorchB4/torchfire5")
 const CAVERN_KEY_COLUMN := NodePath("floor/floor_patch_NW/deco/pillars/PillarVarAA5")
 static var _globals_registered := false
@@ -56,7 +56,9 @@ class Caster:
 	var radiance_opacity := 1.0
 
 var mode := 0
+const GroundReflections := preload("GroundReflections.gd")
 var _world: Node2D
+var _reflections: GroundReflections
 var _view: Viewport
 var _resolve: ShaderMaterial
 var _native_hdr := false
@@ -65,6 +67,8 @@ var _behind_native: ShaderMaterial
 var _behind_resolve: ShaderMaterial
 var _behind_hdr := false
 var _camp_fire: AnimatedSprite2D
+var _camp_bodies := {}
+var _hulls: CAMP_HULLS
 var _cavern_key := Vector4.ZERO
 var _cavern_torch: AnimatedSprite2D
 var _cavern_column_surface: ShaderMaterial
@@ -111,11 +115,12 @@ var _air := preload("AirField.gd").new()
 var _bloom_view: SubViewport
 var _bloom_overlay: ColorRect
 var _bloom_material: ShaderMaterial
-var _previous_bloom_bounds := Rect2()
 
 
 func install(world: Node2D, initial_mode := 2) -> void:
 	_world = world
+	if world.scene_file_path in GroundReflections.WORLDS:
+		_reflections = GroundReflections.new(world.scene_file_path)
 	_view = world.get_viewport()
 	if _view is SubViewport and _view.name == &"NormalWorldViewport" and _view.get_parent() is SubViewportContainer and _view.get_parent().material == null:
 		_native_hdr = _view.use_hdr_2d
@@ -135,6 +140,8 @@ func install(world: Node2D, initial_mode := 2) -> void:
 				_behind_resolve.set_shader_parameter("behind_walls", true)
 	if world.scene_file_path == CAMP_SCENE:
 		_camp_fire = world.get_node_or_null("Bonfire/Wood/Fire") as AnimatedSprite2D
+	_materials.camp_sky = true
+	_hulls = CAMP_HULLS.new(_camp_fire == null)
 	if world.scene_file_path == CAVERN_SCENE:
 		_cavern_torch = world.get_node_or_null(CAVERN_KEY_TORCH) as AnimatedSprite2D
 		if _cavern_torch != null:
@@ -185,16 +192,17 @@ func install(world: Node2D, initial_mode := 2) -> void:
 # RGB is the directional fill in the linear lighting model. Alpha selects its azimuth.
 func _sky_profile() -> Vector4:
 	var scene := _world.scene_file_path.to_lower()
-	if "world2.tscn" in scene:return Vector4(0.25,0.105,0.20,-2.20)
+	if "world2.tscn" in scene:return Vector4(0.36,0.18,0.29,-2.20)
 	if "world3.tscn" in scene:return Vector4(0.105,0.29,0.32,-1.00)
 	if "world4.tscn" in scene:return Vector4(0.20,0.32,0.49,-2.15)
-	if "world5.tscn" in scene:return Vector4(0.26,0.13,0.235,-0.85)
-	if "world6.tscn" in scene:return Vector4(0.17,0.21,0.27,-2.32)
+	if "world5.tscn" in scene:return Vector4(0.32,0.18,0.28,-0.85)
+	if "world6.tscn" in scene:return Vector4(0.21,0.26,0.33,-2.32)
 	if "boglands" in scene:return Vector4(0.10,0.265,0.19,-1.28)
-	if "lostarchive" in scene:return Vector4(0.14,0.19,0.31,-2.21)
+	if "lostarchive" in scene:return Vector4(0.21,0.29,0.45,-2.21)
 	if "training" in scene:return Vector4(0.19,0.16,0.13,-1.10)
-	if _world.scene_file_path == CAMP_SCENE:return Vector4(0.16,0.19,0.26,-1.18)
-	return Vector4(0.105,0.24,0.44,-0.82)
+	# Calibrated against the outer camp floor with no independent ambient term.
+	if _world.scene_file_path == CAMP_SCENE:return Vector4(0.24,0.285,0.39,-1.18)
+	return Vector4(0.15,0.28,0.46,-0.82)
 
 
 func set_mode(value: int) -> void:
@@ -202,9 +210,13 @@ func set_mode(value: int) -> void:
 	var active := mode != 0
 	if mode == RADIANCE_MODE and _rc == null:
 		_rc = RADIANCE_CASCADES.new()
+		_rc.camp = _hulls != null
+		_rc.battle = _hulls.battle
 		_rc.floor_sources = _materials.floor_sources
 		add_child(_rc)
-		RenderingServer.global_shader_parameter_set(&"hot_key_map", _rc.moment_view.get_texture())
+		RenderingServer.global_shader_parameter_set(&"hot_key_map", _rc.key_moments)
+		if _rc.battle:
+			RenderingServer.global_shader_parameter_set(&"hot_fire_reflection", _rc.fire_reflection)
 		RenderingServer.global_shader_parameter_set(&"hot_rc_texture", _rc.output)
 		RenderingServer.global_shader_parameter_set(&"hot_rc_direct", _rc.direct)
 		RenderingServer.global_shader_parameter_set(&"hot_rc_walls", _rc.wall_view.get_texture())
@@ -212,10 +224,12 @@ func set_mode(value: int) -> void:
 		RenderingServer.global_shader_parameter_set(&"hot_rc_directions", _rc.directional)
 		RenderingServer.global_shader_parameter_set(&"hot_rc_local_light", _rc.local_view.get_texture())
 		_install_bloom()
+		if _reflections != null:_reflections.install(self)
 		if _camp_fire == null:_air.install(self)
 	if _rc != null:
 		_rc.set_active(mode == RADIANCE_MODE)
 		if mode != RADIANCE_MODE:_air.hide()
+		if mode != RADIANCE_MODE and _reflections != null:_reflections.hide()
 		_bloom_overlay.visible = mode == RADIANCE_MODE
 		_bloom_view.render_target_update_mode = SubViewport.UPDATE_ALWAYS if mode == RADIANCE_MODE else SubViewport.UPDATE_DISABLED
 	_set_world_hdr(mode == RADIANCE_MODE)
@@ -225,6 +239,7 @@ func set_mode(value: int) -> void:
 	_materials.set_particle_emission(active)
 	_materials.procedural_effects.set_active(mode == RADIANCE_MODE)
 	_materials.set_local_normal_fallbacks(active)
+	if _reflections != null:_reflections.set_pond_mode(mode==RADIANCE_MODE)
 	for entry: Array in _lights.values():
 		var light: PointLight2D = entry[0]
 		if is_instance_valid(light):
@@ -233,7 +248,7 @@ func set_mode(value: int) -> void:
 	for target: SubViewport in [_field, _bounce, _heights]:
 		target.render_target_update_mode = SubViewport.UPDATE_ALWAYS if active and mode != RADIANCE_MODE else SubViewport.UPDATE_DISABLED
 	_field_shader.set_shader_parameter("enable_indirect", mode >= 2)
-	RenderingServer.global_shader_parameter_set(&"hot_scene_light_settings", Vector4(mode, AMBIENT, BOUNCE_GAIN, FIELD_BANDS))
+	RenderingServer.global_shader_parameter_set(&"hot_scene_light_settings", Vector4(mode, 0.0, BOUNCE_GAIN, FIELD_BANDS))
 	RenderingServer.global_shader_parameter_set(&"hot_sky", _sky_profile() if mode == RADIANCE_MODE else Vector4.ZERO)
 	RenderingServer.global_shader_parameter_set(&"hot_cavern_key", _cavern_key if mode == RADIANCE_MODE else Vector4.ZERO)
 	if mode == RADIANCE_MODE:
@@ -343,7 +358,7 @@ func _process(delta: float) -> void:
 		_update_field()
 		if mode==RADIANCE_MODE and _frame_tick!=0:
 			_stage_usec += Time.get_ticks_usec()-started
-			_peak_actors=maxi(_peak_actors,_rc.character_blocker_count)
+			_peak_actors=maxi(_peak_actors,_hulls.count)
 			_peak_sources=maxi(_peak_sources,_rc.emitter_count)
 			_peak_blasts=maxi(_peak_blasts,_blast_count)
 			var rect: Rect2 = _rc.bounds
@@ -440,12 +455,11 @@ func _install_bloom() -> void:
 	_bloom_overlay.material = _bloom_material
 	layer.add_child(_bloom_overlay)
 	_bloom_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	RenderingServer.frame_pre_draw.connect(_prepare_bloom)
+	RenderingServer.frame_pre_draw.connect(_prepare_world_draw)
 
 
-func _prepare_bloom() -> void:
+func _prepare_world_draw() -> void:
 	if mode != RADIANCE_MODE or not is_instance_valid(_rc) or not _rc.bounds.has_area():
-		_previous_bloom_bounds = Rect2()
 		return
 	# A deferred viewport resize can finish after _process. If the camera
 	# moved beyond half our guard band, do not submit an intermediate field.
@@ -453,9 +467,8 @@ func _prepare_bloom() -> void:
 		var center := _view.get_canvas_transform().affine_inverse() * _view.get_visible_rect().get_center()
 		if center.distance_squared_to(_bounds.get_center()) > MARGIN * MARGIN * 0.25:
 			_update_field()
-	# Blur reads the preceding emission viewport. Use its bounds with the final camera.
-	_align_bloom(_previous_bloom_bounds if _previous_bloom_bounds.has_area() else _rc.bounds)
-	_previous_bloom_bounds = _rc.bounds
+	_rc._submit_frame()
+	_align_bloom(_rc.bounds)
 	if _air.field != null:
 		if _world.is_visible_in_tree():_air.stage(_view,_time)
 		else:_air.hide()
@@ -493,6 +506,8 @@ func _setup_parameters() -> void:
 		RenderingServer.global_shader_parameter_add(&"hot_ground_bounds", RenderingServer.GLOBAL_VAR_TYPE_VEC4, Vector4.ZERO)
 		RenderingServer.global_shader_parameter_add(&"hot_ground_mask", RenderingServer.GLOBAL_VAR_TYPE_SAMPLER2D, _ground.get_texture())
 		RenderingServer.global_shader_parameter_add(&"hot_key_map",RenderingServer.GLOBAL_VAR_TYPE_SAMPLER2D,_field.get_texture())
+		RenderingServer.global_shader_parameter_add(&"hot_fire_reflection",RenderingServer.GLOBAL_VAR_TYPE_SAMPLER2D,_field.get_texture())
+		RenderingServer.global_shader_parameter_add(&"hot_has_floor_fire",RenderingServer.GLOBAL_VAR_TYPE_BOOL,false)
 		RenderingServer.global_shader_parameter_add(&"hot_key_bounds",RenderingServer.GLOBAL_VAR_TYPE_VEC4,Vector4.ZERO)
 		RenderingServer.global_shader_parameter_add(&"hot_sky",RenderingServer.GLOBAL_VAR_TYPE_VEC4,Vector4.ZERO)
 		RenderingServer.global_shader_parameter_add(&"hot_world_hdr",RenderingServer.GLOBAL_VAR_TYPE_BOOL,false)
@@ -510,6 +525,7 @@ func _setup_parameters() -> void:
 		RenderingServer.global_shader_parameter_set(&"hot_rc_directions", _field.get_texture())
 		RenderingServer.global_shader_parameter_set(&"hot_rc_has_local_light", false)
 		RenderingServer.global_shader_parameter_set(&"hot_rc_bounds", Vector4.ZERO)
+	RenderingServer.global_shader_parameter_set(&"hot_has_floor_fire",false)
 	_settings_set = true
 
 
@@ -526,6 +542,8 @@ func _on_node_removed(node: Node) -> void:
 	_lights.erase(id)
 	_emissions.erase(id)
 	_torches.erase(id)
+	_camp_bodies.erase(id)
+	if _reflections != null:_reflections.remove(id)
 	_air.emitters.erase(id)
 	if node == _cavern_torch and _cavern_column_surface != null:
 		_cavern_column_surface.set_shader_parameter(&"hot_torch_ink", Vector3.ZERO)
@@ -551,6 +569,12 @@ func _register(node: Node) -> void:
 	if _camp_fire == null:_air.track(node)
 	if node is BRAZIER:return
 	_seen[id] = true
+	if _world.scene_file_path == GroundReflections.BOG and node is Sprite2D:
+		# The clipping parent must not draw its own textured quad.
+		if node.name == &"BogMask":return
+		if node.texture and "/bog/puddles/" in node.texture.resource_path:
+			_reflections.track_pond(node)
+			return
 	var source := EMISSION.for_node(node)
 	if source != null:
 		_emissions[id] = source
@@ -607,9 +631,20 @@ func _register(node: Node) -> void:
 					if rect.has_area():
 						var center: Vector2 = hit.to_global(rect.get_center())
 						face = Vector2(center.y - node.global_position.y, rect.size.y * hit.global_scale.abs().y * pad)
+						if _reflections != null and (node is Sprite2D or node is AnimatedSprite2D):
+							# The visible front touches the floor at the near edge, not the collider centre.
+							_reflections.track_prop(node,face.x+rect.size.y*hit.global_scale.abs().y*.5)
 						break
 		if node is Sprite2D and node.texture != null:
 			var scenery := _try_scenery(node)
+			if _palace_pillar(node):
+				for shape in node.find_children("*","CollisionShape2D",true,false):
+					if shape.shape is CircleShape2D and shape.get_parent() is StaticBody2D:
+						face = Vector2(shape.global_position.y-node.global_position.y,
+							shape.shape.radius*absf(shape.global_scale.y))
+						elevated = true
+						rim_receiver = true
+						break
 			if not scenery and not rim_receiver:
 				var asset := String(node.texture.resource_path.get_file()).to_lower()
 				if asset.begins_with("vault_pillar_") or asset.begins_with("bog_pillars_") or asset.begins_with("bog_statue_") or asset.begins_with("archives_deco_statue") or asset.begins_with("archives_deco_coveredstatue") or asset.begins_with("palace_statue_lord") or asset.begins_with("palace_pillar_basic_big") or asset.begins_with("palace_pillar_twisted_big"):
@@ -623,13 +658,35 @@ func _register(node: Node) -> void:
 			if scenery and not _stamp_records[id].has("wall_sprite"):
 				var caster: Caster = _casters[id]
 				face = Vector2(node.to_global(caster.offset).y - node.global_position.y, caster.size.y * node.global_scale.abs().y * (0.65 if caster.rounded else 0.5))
+			if _reflections != null and actor == null:
+				if scenery and _stamp_records[id].has("wall_sprite"):
+					var lip: float = _casters[id].height if _stamp_records[id].get("ledge",false) else 0.
+					_reflections.track_wall(node,lip)
+				elif face.y > 0. and breakable == null:
+					var front := face.x
+					for shape in node.find_children("*","CollisionShape2D",true,false):
+						if shape.shape is CircleShape2D and shape.get_parent() is StaticBody2D:
+							front = shape.global_position.y-node.global_position.y+shape.shape.radius*absf(shape.global_scale.y)
+							break
+					_reflections.track_prop(node,front)
+				elif _ground_props.has(id):
+					_reflections.track_prop(node,node.to_global(_ground_props[id][1]).y-node.global_position.y)
 			elevated = scenery or elevated
 			rim_receiver = scenery or rim_receiver
 		if node is AnimatedSprite2D and "torchfire" in str(node.name).to_lower():
 			_torches[id] = node
 		BAKED_FRAMES.isolate_linked_material(node, actor != null)
 		_materials.apply(node, elevated, actor, rim_receiver, face)
+		if _camp_fire != null and actor != null and node.name == &"CharacterSprite" and node.get_parent() is CharacterBody2D:
+			_camp_bodies[id] = node
+		if _reflections != null:
+			if actor is Node2D and (node is Sprite2D or node is AnimatedSprite2D):
+				_reflections.track_actor(node,actor)
+			elif _materials.floor_sources.has(id):
+				_reflections.track_floor(node)
 		BAKED_FRAMES.apply(node, actor != null)
+		if _camp_fire == null and actor != null and node is AnimatedSprite2D:
+			_hulls.track(node,actor,_camp_bodies,BAKED_FRAMES.stride_ids(node))
 		if node is AnimatedSprite2D:
 			preload("FlowAtlases.gd").torch(node)
 			BRAZIER.attach(node, get_script().resource_path.get_base_dir())
@@ -680,9 +737,14 @@ func _try_scenery(sprite: Sprite2D) -> bool:
 		return false
 	var rect := sprite.get_rect()
 	if wall:
-		# Flat wall sprites are diagonal or L-shaped. Their visible footprint is the blocker.
-		_caster(sprite, rect.get_center(), rect.size, clampf(rect.size.y * 0.75,20.0,110.0), false, Color(0.69,0.66,0.62))
-		_stamp_records[sprite.get_instance_id()]["wall_sprite"] = true
+		# The long diagonal in a flat stone trim sprite is ground depth, not height.
+		var trim := _world.scene_file_path == CAVERN_SCENE and sprite.scene_file_path.begins_with(
+			"res://Environments/Level1/stonewalls/wall_flat_")
+		var height := 6.0 if trim else clampf(rect.size.y * 0.75,20.0,110.0)
+		_caster(sprite, rect.get_center(), rect.size, height, false, Color(0.69,0.66,0.62))
+		var record: Dictionary = _stamp_records[sprite.get_instance_id()]
+		record["wall_sprite"] = true
+		if trim:record["ledge"] = true
 		return true
 	var width := rect.size.x * 0.45
 	var depth := clampf(rect.size.y * 0.19, 8.0, 25.0)
@@ -880,14 +942,29 @@ func _stamp_ground(slot: int, center: Vector2, size: Vector2, rounded: bool) -> 
 	_ground_batch.set_instance_custom_data(slot, Color(size.x,size.y,float(rounded),0))
 
 
+var _snapshot_sources: Array[Dictionary] = []
+var snapshot_hook: Callable
+
+
 func _update_field() -> void:
 	_update_bounds()
 	var sources := _gather_lights()
+	_snapshot_sources = sources
+	if snapshot_hook.is_valid():
+		snapshot_hook.call(sources)
 	if mode == RADIANCE_MODE:
 		var solids := _draw_height_mask()
 		_stage_ground(solids)
 		_rc.gaze = _materials.gaze_light()
 		_rc.stage_world(_bounds, sources, solids)
+		if _hulls != null:
+			_rc.hull_frame = _hulls.stage(_camp_bodies, _rc.shadow_sources, _camp_fire,
+				_sky_profile(), _rc.bounds, _time, _rc.light_reach, _rc.ledge_height)
+			if _rc.battle:
+				RenderingServer.global_shader_parameter_set(&"hot_has_floor_fire",_rc.hull_frame.decode_u64(32)!=0)
+		if _reflections != null:
+			if _reflections.pond_view != null:_reflections.stage_ponds(_view,_lights)
+			_reflections.stage(_view,sources,_time)
 		_light_count = _rc.emitter_count
 		_reflector_count = _rc.blocker_count
 		_visible_cast_count = solids.size()
@@ -939,7 +1016,7 @@ func _gather_lights(effect_owner: Node = null) -> Array[Dictionary]:
 	var shapes: Dictionary = _materials.procedural_effects.stage(_time, effect_owner)
 	var camp_fire_visible := mode == RADIANCE_MODE and is_instance_valid(_camp_fire) and _camp_fire.is_visible_in_tree()
 	if camp_fire_visible:
-		var power := 0.72 + 0.09 * sin(_time * 5.7)
+		var power := 1.12 + 0.09 * sin(_time * 5.7)
 		_add_light(choices, _camp_fire.global_position, 42.0, Color(1.0, 0.57, 0.25), power, 145.0,
 			Vector2(10, 4), Vector2.ONE, _camp_fire, 0.48, _effect_radiance(_camp_fire))
 		shapes.erase(_camp_fire)
@@ -996,7 +1073,7 @@ func _gather_lights(effect_owner: Node = null) -> Array[Dictionary]:
 						burning.append({"position": position, "height": source.height, "color": source.color.srgb_to_linear(),
 							"power": power, "radius": source.radius, "bounce_offset": source.bounce_offset, "receivers": Vector2.ONE,
 							"mask": null, "mask_texture": null, "mask_gain": source.mask_gain, "mask_shader": null,
-							"player_fill": false, "local_light": false})
+							"player_fill": false, "local_light": false, "floor_fire": true})
 				continue
 			var target := burning if is_burn else choices
 			var mask_shader: Shader
@@ -1016,6 +1093,9 @@ func _gather_lights(effect_owner: Node = null) -> Array[Dictionary]:
 			var entry := _add_light(target, source.anchor.global_position, source.height, source.color,
 				source.energy(_time, mask_shader == null, shader_envelope), source.radius, source.bounce_offset,
 				Vector2.ONE, source.mask, source.mask_gain, mask_shader, false, local_light or blast)
+			if not entry.is_empty() and source.airborne_fire:
+				entry["floor_fire"] = true
+				entry["airborne_fire"] = true
 			if blast and not entry.is_empty():
 				_blast_count+=1
 				# Keep the animated HDR mask for contact lighting and bloom. A stable
@@ -1050,7 +1130,12 @@ func _gather_lights(effect_owner: Node = null) -> Array[Dictionary]:
 		if mode != 0:
 			for cluster: Dictionary in fire.light_clusters():
 				_air.jets.append(Vector3(cluster.position.x,cluster.position.y,minf(.58,cluster.power*.21)))
-				_add_light(choices, cluster.position, 26.0, cluster.color, cluster.power, cluster.radius)
+				var glow := _add_light(choices, cluster.position, 26.0,
+					cluster.color, cluster.power, cluster.radius)
+				if not glow.is_empty():
+					glow["fire_glow"] = true
+					glow["floor_fire"] = true
+					glow["airborne_fire"] = true
 				_dynamic_light_count += 1
 	if mode == RADIANCE_MODE:
 		_burn_light_count = burning.size()

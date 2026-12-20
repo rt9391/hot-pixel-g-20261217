@@ -14,6 +14,24 @@ const DISTANCE_FALLOFF := 0.027
 const PLAYER_FILL_LAYER := 2
 const WAVE_LIGHT_DISTANCE := 38.0
 
+# Child viewports rasterize first. Run the compute list here, before the
+# world canvases sample it, without asking the main device to sync.
+class WorldSolve extends CompositorEffect:
+	var pending: Callable
+
+	func _init() -> void:
+		effect_callback_type = EFFECT_CALLBACK_TYPE_PRE_OPAQUE
+
+	func stage(job: Callable) -> void:
+		pending = job
+
+	func _render_callback(_kind: int, _data: RenderData) -> void:
+		if pending.is_valid():
+			pending.call()
+			pending = Callable()
+
+var _solve_view: SubViewport
+var _world_solve: WorldSolve
 var output := Texture2DRD.new()
 var floor_sources := {}
 var floor_proxies := {}
@@ -23,6 +41,11 @@ var _floor := RID()
 var floor_enabled := true
 var direct := Texture2DRD.new()
 var directional := Texture2DRD.new()
+var key_moments := Texture2DRD.new()
+var fire_reflection := Texture2DRD.new()
+var _fire_reflection := RID()
+var ledge_view: SubViewport
+var ledge_height := 0.
 var active := false
 var bounce_enabled := true
 var wall_emission_projection := true
@@ -31,6 +54,7 @@ var publish_world_field := true
 var light_reach := DEFAULT_REACH
 var gaze: Dictionary = {}
 var emitter_count := 0
+var shadow_sources: Array[Dictionary] = []
 var mask_count := 0
 var blocker_count := 0
 var character_blocker_count := 0
@@ -51,6 +75,7 @@ var moment_view: SubViewport
 var _moments: MultiMesh
 var _emitter_batch: MultiMesh
 var _player_fill_batch: MultiMesh
+var _fire_glow_batch: MultiMesh
 var _character_batch: MultiMesh
 var _wall_batch: MultiMesh
 var _masks := MASKS.new()
@@ -80,6 +105,7 @@ var _last_history_falloff := 0.0
 var _last_history_projection := false
 var _direct := RID()
 var _direct_tiles := RID()
+var _key_moments := RID()
 var _projected_emission := RID()
 var _reflected := RID()
 var _output := RID()
@@ -87,6 +113,15 @@ var _empty := RID()
 var _bound_inputs: Array[RID] = []
 var _solve_emission := RID()
 var _push_constants := PackedByteArray()
+var camp := false
+var battle := false
+var _before_gaze := RID()
+var hull_frame := PackedByteArray()
+var _hull_buffer := RID()
+var _fire_tiles := RID()
+var _other_tiles := RID()
+var _lamp_owners := RID()
+var _lamp_parent := RID()
 
 
 func _ready() -> void:
@@ -96,7 +131,29 @@ func _ready() -> void:
 	assert(BOUNCE_ATLAS.x % 16 == 0 and BOUNCE_ATLAS.y % 16 == 0)
 	var path: String = get_script().resource_path.get_base_dir().path_join("RadianceCascades.comp")
 	_code = FileAccess.get_file_as_string(path)
-	emission_view = _viewport("RadianceEmission", self)
+	if camp:
+		var hull_code := FileAccess.get_file_as_string(path.get_base_dir().path_join("CampHulls.glslinc"))
+		if battle:hull_code = "#define BATTLE_VOLUME\n"+hull_code
+		_code = _code.replace("// CAMP_HULLS",hull_code)
+	var inputs: Node = self
+	if publish_world_field:
+		_world_solve = WorldSolve.new()
+		_solve_view = SubViewport.new()
+		_solve_view.name = "RadianceSolve"
+		_solve_view.size = Vector2i(16,16)
+		_solve_view.world_2d = World2D.new()
+		_solve_view.own_world_3d = true
+		_solve_view.render_target_update_mode = SubViewport.UPDATE_DISABLED
+		var camera := Camera3D.new()
+		camera.compositor = Compositor.new()
+		camera.compositor.compositor_effects = [_world_solve]
+		_solve_view.add_child(camera)
+		add_child(_solve_view)
+		camera.make_current()
+		inputs = _solve_view
+	else:
+		RenderingServer.frame_post_draw.connect(_submit_frame)
+	emission_view = _viewport("RadianceEmission", inputs)
 	_shape_view = _viewport("RadianceShapeSamples", emission_view)
 	_shape_view.size = SIZE * SHAPE_SAMPLING
 	_shape_view.size_2d_override = SIZE
@@ -113,6 +170,8 @@ func _ready() -> void:
 	resolve.material = resolve_material
 	emission_view.add_child(resolve)
 	wall_view = _viewport("RadianceWalls", emission_view)
+	if battle:
+		ledge_view = _viewport("LowStone", inputs)
 	# Rasterize the occluded aura once. The cascade gets the diffuse share,
 	# while the direct resolve samples its original narrow cores.
 	_area_view = _viewport("RadianceArea", emission_view)
@@ -129,7 +188,7 @@ func _ready() -> void:
 	_area_resolve.material = area_material
 	_area_resolve.hide()
 	emission_view.add_child(_area_resolve)
-	local_view = _viewport("RadianceWeaponLight", self)
+	local_view = _viewport("RadianceWeaponLight", inputs)
 	local_mask_view = _viewport("RadianceWeaponMasks", emission_view)
 	local_mask_view.size = SIZE * 4
 	local_mask_view.size_2d_override = SIZE
@@ -160,19 +219,20 @@ func _ready() -> void:
 	spread.material = _local_material
 	local_view.add_child(spread)
 	if publish_world_field:
-		floor_view = _viewport("FloorAlbedo", self)
-		moment_view = _viewport("LightMoments", self)
+		floor_view = _viewport("FloorAlbedo", inputs)
+		moment_view = _viewport("LightMoments", inputs)
+		moment_view.size = SIZE * Vector2i(2,4 if battle else 2)
 		_moments = _new_batch(moment_view, null, 1, preload("LightMoment.gdshader"))
 	_emitter_batch = _new_batch(emission_view, wall_view.get_texture())
 	_player_fill_batch = _new_batch(emission_view, wall_view.get_texture(), PLAYER_FILL_LAYER)
+	_fire_glow_batch = _new_batch(emission_view, wall_view.get_texture(), 1, SPLAT, true)
 	_character_batch = _new_batch(wall_view)
 	_wall_batch = _new_batch(wall_view)
-	RenderingServer.frame_post_draw.connect(_submit_frame)
 	RenderingServer.call_on_render_thread(_initialize)
 
 
 func add_bloom_source() -> ViewportTexture:
-	bloom_source_view = _viewport("RadianceVisibleEmission", self)
+	bloom_source_view = _viewport("RadianceVisibleEmission", _solve_view)
 	# Use the GI draw list with the player fill layer culled.
 	bloom_source_view.world_2d = emission_view.world_2d
 	bloom_source_view.canvas_cull_mask = 1
@@ -185,11 +245,13 @@ func set_active(enabled: bool) -> void:
 	active = enabled
 	_prepared = false
 	var update := SubViewport.UPDATE_ALWAYS if active else SubViewport.UPDATE_DISABLED
+	if publish_world_field:_solve_view.render_target_update_mode = update
 	if floor_view != null:floor_view.render_target_update_mode = update
 	if moment_view != null:moment_view.render_target_update_mode = update
 	emission_view.render_target_update_mode = update
 	_shape_view.render_target_update_mode = update
 	wall_view.render_target_update_mode = update
+	if battle:ledge_view.render_target_update_mode = update
 	if bloom_source_view != null:
 		bloom_source_view.render_target_update_mode = update
 	if not active:
@@ -248,16 +310,18 @@ func stage(world_rect: Rect2, emitters: Array[Dictionary], solids: Array[Diction
 	_masks.begin(emitters)
 	var keys := 0
 	if moment_view != null:
-		_reserve(_moments,emitters.size())
+		_reserve(_moments,emitters.size()*(8 if battle else 4))
 		RenderingServer.global_shader_parameter_set(&"hot_key_bounds",Vector4(origin.x,origin.y,bounds.size.x,bounds.size.y))
 	_reserve(_emitter_batch, emitters.size())
 	emitter_count = 0
+	shadow_sources.clear()
 	mask_count = 0
 	var area_active := false
 	var previous_local := local_mask_count > 0
 	local_mask_count = 0
 	var points := 0
 	var player_fills := 0
+	var fire_glows := 0
 	for light in emitters:
 		var receivers: Vector2 = light.get("receivers", Vector2.ONE)
 		var position: Vector2 = light.position
@@ -306,33 +370,58 @@ func stage(world_rect: Rect2, emitters: Array[Dictionary], solids: Array[Diction
 				_reserve(_player_fill_batch, player_fills + 1)
 				_stamp(_player_fill_batch, player_fills, (position - origin) / cell, footprint, 0.0, stamp)
 				player_fills += 1
+			elif light.get("fire_glow", false):
+				_reserve(_fire_glow_batch, fire_glows + 1)
+				_stamp(_fire_glow_batch, fire_glows, (position - origin) / cell, footprint, 0.0, stamp)
+				fire_glows += 1
 			else:
-				_stamp(_emitter_batch, points, (position - origin) / cell, footprint, 0.0, stamp)
+				# Integrating through a wider core takes more samples. Match the
+				# isolated lamp's energy with a skirt plus inverse-width core gain.
+				var core_cells := footprint.x / light_reach
+				var density := 0.18 + 0.63 / maxf(core_cells,1.)
+				var volume := Color(ink.r*density,ink.g*density,ink.b*density,-light_reach)
+				_stamp(_emitter_batch, points, (position - origin) / cell, footprint, 0.0, volume)
 				points += 1
 		# Lines and large transient masks have no single stable optical centre.
 		if moment_view != null and not light.get("player_fill",false) and not light.get("local_light",false) and not (source is Line2D or source is Polygon2D) and not light.get("area_emitter", false):
 			var radius := clampf(float(light.radius)*1.12,42.0,168.0)
 			var strength := minf(5.0,ink.get_luminance()*mask_gain)
 			if strength > 0.012:
-				_stamp(_moments,keys,(position-origin)/cell,Vector2.ONE*(2.0*radius/cell),0.0,Color(radius,strength,float(light.get("height",53.0)),1))
-				keys += 1
+				var center := (position-origin)/cell
+				var sectors := 8 if battle and not light.get("floor_fire",false) else 4
+				for quadrant in sectors:
+					var tile := Vector2(quadrant%2,quadrant/2)
+					_stamp(_moments,keys,center+tile*Vector2(SIZE),Vector2.ONE*(2.0*radius/cell),
+						0.0,Color(radius,strength,float(light.get("height",53.0)),quadrant))
+					keys += 1
+		# Rejected masks and off-grid splats contributed no light to shadow.
+		if camp:shadow_sources.append(light)
 		emitter_count += 1
 	if moment_view != null:_moments.visible_instance_count = keys
 	_emitter_batch.visible_instance_count = points
 	_player_fill_batch.visible_instance_count = player_fills
+	_fire_glow_batch.visible_instance_count = fire_glows
 	_reserve(_wall_batch, solids.size())
 	_reserve(_character_batch, solids.size())
 	blocker_count = 0
 	character_blocker_count = 0
+	var wall_masks := 0
+	ledge_height = 0.
 	for item in solids:
 		var caster = item.caster
+		if battle and item.get("ledge",false):
+			_paint_mask(mask_to_field,caster.node,ledge_view,Color.WHITE,true)
+			ledge_height = caster.height
+			continue
 		if item.get("wall_sprite", false) and _paint_mask(mask_to_field, caster.node, wall_view, caster.reflectance.srgb_to_linear(), true):
 			# The sprite proxy is separate from the rectangular MultiMesh slots.
+			wall_masks += 1
 			continue
 		var center: Vector2 = item.center
 		var dimensions: Vector2 = item.size
 		var angle: float = item.rotation if item.has("rotation") else caster.node.global_rotation
 		if caster.radiance_opacity < 1.0:
+			if camp:continue
 			var footprint := dimensions * (1.65 / cell)
 			_stamp(_character_batch, character_blocker_count, (center - origin) / cell, footprint * 1.30, angle,
 				Color(0.0, 0.0, 0.0, caster.radiance_opacity))
@@ -347,8 +436,9 @@ func stage(world_rect: Rect2, emitters: Array[Dictionary], solids: Array[Diction
 	_wall_batch.visible_instance_count = blocker_count
 	_character_batch.visible_instance_count = character_blocker_count
 	# Character footprints have zero reflectance. Their shadows still enter the direct solve.
-	_has_reflectors = solids.size() > character_blocker_count
-	blocker_count = solids.size()
+	blocker_count += wall_masks
+	_has_reflectors = blocker_count > 0
+	blocker_count += character_blocker_count
 	for surface in silhouettes:
 		if _paint_mask(mask_to_field, surface.item, wall_view, surface.reflectance.srgb_to_linear(), true):
 			blocker_count += 1
@@ -393,7 +483,8 @@ func _viewport(label: String, parent: Node) -> SubViewport:
 	return view
 
 
-func _new_batch(view: SubViewport, occluders: Texture2D = null, layer := 1, program: Shader = SPLAT) -> MultiMesh:
+func _new_batch(view: SubViewport, occluders: Texture2D = null, layer := 1,
+		program: Shader = SPLAT, fire_glow := false) -> MultiMesh:
 	var batch := MultiMesh.new()
 	batch.transform_format = MultiMesh.TRANSFORM_2D
 	batch.use_custom_data = true
@@ -407,6 +498,10 @@ func _new_batch(view: SubViewport, occluders: Texture2D = null, layer := 1, prog
 	draw.multimesh = batch
 	var material := ShaderMaterial.new()
 	material.shader = program
+	if layer == PLAYER_FILL_LAYER and program == SPLAT:
+		material.set_shader_parameter("player_fill",true)
+	if fire_glow:
+		material.set_shader_parameter("fire_glow", true)
 	if occluders != null:
 		material.set_shader_parameter("walls", occluders)
 	draw.material = material
@@ -426,13 +521,22 @@ func _stamp(batch: MultiMesh, index: int, center: Vector2, dimensions: Vector2, 
 
 func _submit_frame() -> void:
 	if active and _prepared:
-		# The input viewports have drawn; their textures stay on the main rendering device.
 		var falloff := DISTANCE_FALLOFF / (1.0 + 0.9 * (light_reach - 1.0))
-		RenderingServer.call_on_render_thread(_solve.bind(emission_view.get_texture().get_rid(),
+		var job := _solve.bind(emission_view.get_texture().get_rid(),
 			wall_view.get_texture().get_rid(), bounds, bounce_enabled and _has_reflectors, falloff, _grid_origin,
 			wall_emission_projection and blocker_count > character_blocker_count, _history_epoch,
 			floor_view.get_texture().get_rid() if floor_view != null else RID(), floor_enabled and bounce_enabled, gaze,
-			_area_view.get_texture().get_rid() if _area_resolve.visible else RID()))
+			_area_view.get_texture().get_rid() if _area_resolve.visible else RID(),hull_frame,
+			moment_view.get_texture().get_rid() if publish_world_field else RID(),
+			ledge_view.get_texture().get_rid() if battle else RID())
+		if publish_world_field:
+			var phase := Vector2.ZERO if camp else Vector2(_grid_origin.x & 1, _grid_origin.y & 1) / Vector2(SIZE)
+			RenderingServer.global_shader_parameter_set(&"hot_rc_probe_phase", phase)
+			RenderingServer.global_shader_parameter_set(&"hot_rc_bounds",
+				Vector4(bounds.position.x,bounds.position.y,bounds.size.x,bounds.size.y))
+			RenderingServer.call_on_render_thread(_world_solve.stage.bind(job))
+		else:
+			RenderingServer.call_on_render_thread(job)
 
 
 func _initialize() -> void:
@@ -454,14 +558,38 @@ func _initialize() -> void:
 	sampler_state.mag_filter = RenderingDevice.SAMPLER_FILTER_LINEAR
 	_sampler = _rd.sampler_create(sampler_state)
 	_push_constants.resize(64)
+	if camp:
+		var packed := PackedByteArray()
+		packed.resize(preload("CampHulls.gd").BATTLE_BYTES if battle else 36*16)
+		var filename := "BattleHulls.bin" if battle else "CampHulls.bin"
+		packed.append_array(FileAccess.get_file_as_bytes(get_script().resource_path.get_base_dir().path_join(filename)))
+		_hull_buffer = _rd.storage_buffer_create(packed.size(),packed)
+		_before_gaze = _texture(SIZE*2)
+		# Battle uses the campfire sampler for the sky and per-lamp visibility atlas.
+		_fire_tiles = _texture(SIZE*Vector2i(8,9) if battle else CASCADE_ATLAS)
+		# Slot 0 holds RGB and angular moment. Four scalar contributions
+		# per subsequent tile share its ray march and probe lattice.
+		if battle:
+			var atlas := CASCADE_ATLAS * Vector2i(6,3)
+			# Three 2x2 sector sets: reflected fire, incident fire, other lamp moments.
+			_fire_reflection = _texture(SIZE*Vector2i(2,6))
+			fire_reflection.texture_rd_rid = _fire_reflection
+			_other_tiles = _texture(atlas)
+			_lamp_parent = _texture(atlas)
+			_lamp_owners = _texture(atlas)
+		else:
+			_other_tiles = _texture(CASCADE_ATLAS)
 	_seed = [_texture(SIZE), _texture(SIZE)]
 	_cascades = [_texture(CASCADE_ATLAS), _texture(CASCADE_ATLAS)]
 	_bounce_cascades = [_texture(BOUNCE_ATLAS), _texture(BOUNCE_ATLAS)]
 	_bounce_current = _texture(BOUNCE_ATLAS)
 	_bounce_history = [_texture(BOUNCE_ATLAS), _texture(BOUNCE_ATLAS)]
-	if publish_world_field:_floor = _texture(SIZE)
+	if publish_world_field:
+		_floor = _texture(SIZE)
+		_key_moments = _texture(SIZE*2)
+		key_moments.texture_rd_rid = _key_moments
 	_direct = _texture(SIZE)
-	_direct_tiles = _texture(CASCADE_ATLAS)
+	_direct_tiles = _texture(CASCADE_ATLAS * 2 if camp else CASCADE_ATLAS)
 	_projected_emission = _texture(SIZE)
 	_reflected = _texture(SIZE)
 	_output = _texture(SIZE)
@@ -485,7 +613,8 @@ func _texture(size: Vector2i) -> RID:
 
 
 func _solve(emission: RID, walls: RID, world_rect: Rect2, bounce: bool, falloff: float, grid_origin: Vector2i,
-		project_emission: bool, epoch: int, terrain: RID, use_floor: bool, beam: Dictionary, area: RID) -> void:
+		project_emission: bool, epoch: int, terrain: RID, use_floor: bool, beam: Dictionary, area: RID,
+		poses: PackedByteArray, moments: RID, ledges: RID) -> void:
 	if not _pipeline.is_valid() or not active or epoch != _history_epoch:
 		return
 	var emission_rd := RenderingServer.texture_get_rd_texture(emission)
@@ -493,9 +622,11 @@ func _solve(emission: RID, walls: RID, world_rect: Rect2, bounce: bool, falloff:
 	if not emission_rd.is_valid() or not wall_rd.is_valid():
 		return
 	var ground_rd := RenderingServer.texture_get_rd_texture(terrain) if terrain.is_valid() else RID()
-	if _bound_inputs != [emission_rd, wall_rd, ground_rd]:
+	var moment_rd := RenderingServer.texture_get_rd_texture(moments) if moments.is_valid() else RID()
+	var ledge_rd := RenderingServer.texture_get_rd_texture(ledges) if battle else _empty
+	if _bound_inputs != [emission_rd, wall_rd, ground_rd, moment_rd, ledge_rd]:
 		_free_sets()
-		_bound_inputs.assign([emission_rd, wall_rd, ground_rd])
+		_bound_inputs.assign([emission_rd, wall_rd, ground_rd, moment_rd, ledge_rd])
 		_last_history_epoch = -1
 	_push_constants.encode_s32(20, grid_origin.x)
 	_push_constants.encode_s32(24, grid_origin.y)
@@ -512,11 +643,16 @@ func _solve(emission: RID, walls: RID, world_rect: Rect2, bounce: bool, falloff:
 		_push_constants.encode_float(56, center.x)
 		_push_constants.encode_float(60, center.y)
 	_solve_emission = _projected_emission if project_emission else emission_rd
+	if camp:
+		_rd.buffer_update(_hull_buffer,0,poses.size(),poses)
 
 	if profile_gpu:
 		_rd.capture_timestamp("HOT_RC_seed_begin")
 	var commands := _rd.compute_list_begin()
 	_rd.compute_list_bind_compute_pipeline(commands, _pipeline)
+	# Publish the exact lamp directions used by this solve to both world cameras.
+	if publish_world_field:
+		_dispatch(commands,14,0,0,false,_empty,moment_rd,_empty,_key_moments,SIZE*2)
 	if project_emission:
 		_dispatch(commands, 7, 0, 0, false, _empty, _empty, _empty, _projected_emission, SIZE)
 	_dispatch(commands, 0, 0, 0, false, _empty, _empty, _empty, _seed[0], SIZE)
@@ -531,12 +667,26 @@ func _solve(emission: RID, walls: RID, world_rect: Rect2, bounce: bool, falloff:
 
 	commands = _rd.compute_list_begin()
 	_rd.compute_list_bind_compute_pipeline(commands, _pipeline)
-	_solve_levels(commands, _seed[front], false, falloff, enabled)
 	var tiles: RID = _cascades[0] if enabled else _direct_tiles
+	if camp:
+		if battle:
+			var layers := 1 + int(poses.decode_float(52)) # counts.y plus sky
+			var tiles_used := Vector2i(mini(layers,8),ceili(layers/8.0))
+			_dispatch(commands,13,0,0,false,_empty,ledge_rd,_empty,_fire_tiles,SIZE*tiles_used)
+			var occluded := (poses.decode_float(48)>0. or poses.decode_float(40)>0.) and poses.decode_float(60)>0.
+			if layers>2 and (occluded or poses.decode_u64(32)!=0):
+				_dispatch(commands,15,0,0,false,_empty,_empty,_empty,_lamp_owners,SIZE)
+		else:
+			_solve_levels(commands, _seed[front], false, falloff, false, 1)
+		_solve_levels(commands, _seed[front], false, falloff, false, 2)
+		if enabled:tiles = _before_gaze
+		_dispatch(commands,12,0,0,false,_empty,_other_tiles,_empty,tiles,SIZE*2,0.,_fire_tiles)
+	else:
+		_solve_levels(commands, _seed[front], false, falloff, enabled)
 	var area_rd := RenderingServer.texture_get_rd_texture(area) if area.is_valid() else RID()
 	_dispatch(commands, 3, 0, int(area_rd.is_valid()), false, _empty, tiles, _empty, _direct, SIZE, 0.0, area_rd)
 	if enabled:
-		_dispatch(commands, 11, 0, 0, false, tiles, _empty, _direct, _direct_tiles, SIZE)
+		_dispatch(commands, 11, 0, 0, false, tiles, _empty, _direct, _direct_tiles, SIZE*2 if camp else SIZE)
 	if _floor.is_valid():
 		_dispatch(commands, 10, 0, 0, use_floor and ground_rd.is_valid(), _direct,
 			ground_rd if ground_rd.is_valid() else _empty, _empty, _floor, SIZE)
@@ -556,11 +706,6 @@ func _solve(emission: RID, walls: RID, world_rect: Rect2, bounce: bool, falloff:
 	_rd.compute_list_end()
 	if profile_gpu:
 		_rd.capture_timestamp("HOT_RC_solve_end")
-	if publish_world_field:
-		var phase := Vector2(grid_origin.x & 1, grid_origin.y & 1) / Vector2(SIZE)
-		RenderingServer.global_shader_parameter_set(&"hot_rc_probe_phase", phase)
-		RenderingServer.global_shader_parameter_set(&"hot_rc_bounds",
-			Vector4(world_rect.position.x, world_rect.position.y, world_rect.size.x, world_rect.size.y))
 
 
 func _update_history_constants(world_rect: Rect2, grid_origin: Vector2i, epoch: int, falloff: float,
@@ -586,7 +731,7 @@ func _update_history_constants(world_rect: Rect2, grid_origin: Vector2i, epoch: 
 	_last_history_projection = project_emission
 
 
-func _solve_levels(commands: int, distance_field: RID, bounce: bool, falloff: float, defer_tiles := false) -> void:
+func _solve_levels(commands: int, distance_field: RID, bounce: bool, falloff: float, defer_tiles := false, group := 0) -> void:
 	var upper := _empty
 	for level in range(LEVELS - 1, -1, -1):
 		# Keep near-wall probes on the original lattice to avoid over-sampling
@@ -596,8 +741,13 @@ func _solve_levels(commands: int, distance_field: RID, bounce: bool, falloff: fl
 		var cascades := _bounce_cascades if coarse else _cascades
 		var target := level % 2
 		var result := _direct_tiles if not bounce and not defer_tiles and level == 0 else cascades[target]
-		_dispatch(commands, 2, level, 0, bounce, distance_field, upper,
-			_reflected if bounce else _empty, result, atlas, falloff)
+		if level == 0 and group != 0:result = _fire_tiles if group == 1 else _other_tiles
+		var auxiliary := _reflected if bounce else _empty
+		if battle and not bounce:
+			result = _other_tiles if target==0 else _lamp_parent
+			auxiliary = _lamp_owners
+		_dispatch(commands, 2, level, group, bounce, distance_field, upper,
+			auxiliary, result, atlas, falloff)
 		upper = result
 
 
@@ -633,6 +783,18 @@ func _set_for(source: RID, upper: RID, reflection: RID, target: RID, emission: R
 			uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
 			uniform.add_id([source, upper, reflection, target][index - 2])
 		uniforms.append(uniform)
+	if camp:
+		var hulls := RDUniform.new()
+		hulls.binding = 6
+		hulls.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
+		hulls.add_id(_hull_buffer)
+		uniforms.append(hulls)
+	if battle:
+		var spec := RDUniform.new()
+		spec.binding = 7
+		spec.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+		spec.add_id(_fire_reflection)
+		uniforms.append(spec)
 	var uniform_set := _rd.uniform_set_create(uniforms, _shader, 0)
 	_sets[key] = uniform_set
 	return uniform_set
@@ -651,6 +813,8 @@ func _exit_tree() -> void:
 	direct.texture_rd_rid = RID()
 	output.texture_rd_rid = RID()
 	directional.texture_rd_rid = RID()
+	key_moments.texture_rd_rid = RID()
+	fire_reflection.texture_rd_rid = RID()
 	RenderingServer.call_on_render_thread(_release)
 
 
@@ -658,6 +822,6 @@ func _release() -> void:
 	if _rd == null:
 		return
 	_free_sets()
-	for item: RID in [_pipeline, _shader, _sampler] + _textures:
+	for item: RID in [_pipeline, _shader, _sampler, _hull_buffer] + _textures:
 		if item.is_valid():
 			_rd.free_rid(item)

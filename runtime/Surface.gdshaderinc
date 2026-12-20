@@ -26,19 +26,27 @@ global uniform vec4 hot_key_bounds;
 global uniform sampler2D hot_key_map : filter_linear, repeat_disable;
 
 varying vec2 hot_world_fragment;
-float hot_key_height(vec2 world) {
-	if (hot_key_bounds.z<=0.0) return 53.0;
-	vec4 field=texture(hot_key_map,(world-hot_key_bounds.xy)/hot_key_bounds.zw);
+vec4 hot_key_sector(vec2 world,vec2 tile) {
+	if (hot_rc_bounds.z<=0.0 || hot_sky.a==0.0) return vec4(0.0);
+	vec2 uv=(world-hot_rc_bounds.xy)/hot_rc_bounds.zw;
+	vec2 margin=1.0/vec2(textureSize(hot_key_map,0));
+	return texture(hot_key_map,(tile+clamp(uv,margin,1.0-margin))*0.5);
+}
+float hot_key_height(vec4 field) {
 	return mix(53.0,clamp(8192.0*field.a/max(field.b,.0001),1.0,112.0),smoothstep(.015,.48,field.b));
 }
-vec4 hot_key_light(vec2 world) {
-	if (hot_key_bounds.z<=0.0 || hot_sky.a==0.0) return vec4(0.0);
-	vec2 uv=(world-hot_key_bounds.xy)/hot_key_bounds.zw;
-	vec3 field=texture(hot_key_map,uv).rgb;
+vec4 hot_key_light(vec4 field) {
 	vec2 delta=field.xy*(128.0/max(field.z,0.0001));
 	float d=length(delta);
 	float confidence=smoothstep(0.015,0.48,field.z)*smoothstep(2.0,12.0,d);
 	return vec4(delta/max(d,0.001),d,confidence);
+}
+
+vec3 hot_sector_light(vec2 axis,vec4 field,float height,out float weight) {
+	vec4 key=hot_key_light(field);
+	weight=key.w*smoothstep(.42,.94,dot(axis,key.xy));
+	vec3 v=vec3(key.xy*key.z*vec2(1.,1.34),hot_key_height(field)-height);
+	return normalize(mix(normalize(vec3(axis,.48)),v/max(length(v),.01),weight));
 }
 
 float hot_sky_window(vec2 p) {
@@ -168,9 +176,11 @@ vec3 hot_radiance_color(vec3 original, vec3 albedo, vec2 uv, vec3 direct, vec3 b
 	vec3 light = direct * (1.0 + contrast * 0.12) + fill;
 	float peak = max(light.r, max(light.g, light.b));
 	float gain = 1.472 * edge / (1.0 + 0.23 * max(0.0, peak - 0.6));
+	vec3 sky = vec3(0.0);
+#ifndef HOT_CAMP_GI
 	float key = dot(direct, vec3(0.38, 0.53, 0.09)) * edge;
-	float ambient = hot_scene_light_settings.y * (1.0 - 0.27 * contrast * (1.0 - smoothstep(0.02, 0.96, key)));
-	vec3 sky = vec3(ambient) + hot_cavern_ambient(receives_shadow_contrast) + hot_sky_light(normal,contrast,key);
+	sky = hot_cavern_ambient(receives_shadow_contrast) + hot_sky_light(normal,contrast,key);
+#endif
 	vec3 rgb = base * (sky + light * gain + hot_mounted_torch_light(normal)) + specular * edge;
 	vec3 luma = vec3(0.2126,0.7152,0.0722);
 	indirect_share = dot(base * (sky + fill * gain), luma) / max(dot(rgb,luma), 0.00001);
@@ -184,7 +194,7 @@ vec3 hot_shade_surface(vec3 original, vec3 albedo, vec2 uv, vec3 direct, vec3 sp
 	if (hot_scene_light_settings.x > 1.5) {
 		indirect = hot_light_band(uv, 2.0 + hot_receiver_height) * hot_scene_light_settings.z;
 	}
-	vec3 illumination = vec3(hot_scene_light_settings.y) + (direct * 3.2 + indirect) * edge;
+	vec3 illumination = (direct * 3.2 + indirect) * edge;
 	vec3 diffuse = max(mix(albedo, original, 0.32), vec3(0.0));
 	vec3 base = pow(diffuse, vec3(2.2)) + diffuse * 0.18;
 	vec3 rgb = base * illumination + specular * (3.2 * edge);

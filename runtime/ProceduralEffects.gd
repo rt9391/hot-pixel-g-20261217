@@ -122,7 +122,10 @@ static func describe(scene: String, asset: String, node_name: String, node_class
 		return _profile(Kernel.SHARD, Color(0.37, 0.76, 1.0))
 	if texture.begins_with("burning_skull_fire"):
 		return _profile(Kernel.COLUMN, FIRE)
-	if "/icecolumn" in tag or "/icespikes_hailstorm" in tag or "/fallingcrystal.tscn" in tag or "/bloodspikes.tscn" in tag:
+	# IceColumn needs the native partial-emission compensation in Materials.
+	if "/icecolumn" in tag:
+		return {}
+	if "/icespikes_hailstorm" in tag or "/fallingcrystal.tscn" in tag or "/bloodspikes.tscn" in tag:
 		return _profile(Kernel.SHARD, BLOOD if "blood" in tag else ICE, true, true)
 	if "/lavabomb" in tag:
 		return _profile(Kernel.ORB, FIRE, false, true)

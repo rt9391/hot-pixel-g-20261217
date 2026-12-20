@@ -45,6 +45,7 @@ var _pixel_grid := PIXEL_GRID.new()
 var _pixel_uv := RegEx.create_from_string("\\bUV\\b")
 var _pixel_reads := RegEx.create_from_string("\\btexture\\s*\\(\\s*(TEXTURE|normal_map|hot_baked_normal|hot_material_mask|emissive_texture)\\s*,\\s*UV\\s*\\)")
 var _material_masks := PBR_MASKS.new()
+var _reported_swordsman_surfaces := {}
 var procedural_effects := PROCEDURAL_EFFECTS.new()
 var _scenery_normals := PBR_MASKS.new("scenery_normals")
 var _variants: Dictionary = {}
@@ -58,12 +59,14 @@ var _render_mode := RegEx.new()
 var _entry := RegEx.new()
 var _relative_include := RegEx.new()
 var applied := 0
+var camp_sky := false
 
 
 func _init() -> void:
 	var directory: String = get_script().resource_path.get_base_dir()
 	_snippet = FileAccess.get_file_as_string(directory.path_join(SURFACE))
-	_ground_snippet = FileAccess.get_file_as_string(directory.path_join("GroundSurface.gdshaderinc"))
+	_ground_snippet = FileAccess.get_file_as_string(directory.path_join("GroundWetness.gdshaderinc"))
+	_ground_snippet += "\n" + FileAccess.get_file_as_string(directory.path_join("GroundSurface.gdshaderinc"))
 	_contact_snippet = FileAccess.get_file_as_string(directory.path_join(CONTACT_SHADOW))
 	_actor_snippet = FileAccess.get_file_as_string(directory.path_join(ACTOR_SURFACE))
 	_rim_snippet = FileAccess.get_file_as_string(directory.path_join(RIM_LIGHT))
@@ -290,8 +293,14 @@ func apply(item: CanvasItem, elevated: bool, actor: Node, rim_receiver := false,
 	var scenery_receiver := normal_mapped and actor == null
 	var rim := (rim_receiver and shadow == Vector2.ZERO and texture != null
 		and not "shadow" in String(item.name).to_lower())
-	var grounded_legs := (rim and actor != null and actor.scene_file_path == SWORDSMAN_SCENE
-		and item == actor.get_node_or_null(^"KinematicMover/Swordsman_Legs"))
+	var rim_foot := INF
+	if rim and actor != null and item is Node2D:
+		var anchor: Node = item
+		while anchor != actor:
+			if anchor is Node2D and (anchor is CharacterBody2D or anchor.name == &"KinematicMover" or "2DMover" in String(anchor.name)):
+				rim_foot = anchor.global_position.y - item.global_position.y
+				break
+			anchor = anchor.get_parent()
 	var pixel_rim_anchor := rim and actor != null and use_pixel
 	var upright_scenery := rim and elevated and actor == null
 	var wall_face := upright_scenery and ("/walls/wall" in texture.resource_path.to_lower() or item.name == &"HouseSidearea")
@@ -301,7 +310,7 @@ func apply(item: CanvasItem, elevated: bool, actor: Node, rim_receiver := false,
 	var key := "%d/%d/%s/%d/%d/%d/%d/%d/%d/%d/%s/%d" % [material_id, int(elevated), shadow, int(normal_mapped), mask_id,
 		int(swordsman_receiver), int(scenery_receiver), int(rim), int(upright_scenery), normal_id, pixel, int(pixel_rim_anchor)]
 	if floor_tile != Vector2i.ZERO:key += "/tile" + str(floor_tile)
-	if grounded_legs:key += "/grounded_legs"
+	if is_finite(rim_foot):key += "/foot" + str(rim_foot)
 	if wall_face:key += "/wall"
 	if face.y > 0.0:key += "/front" + str(face)
 	if ground > -2.0:key += "/ground" + str(ground)
@@ -330,7 +339,7 @@ func apply(item: CanvasItem, elevated: bool, actor: Node, rim_receiver := false,
 			variant.set_shader_parameter("hot_contact", shadow)
 		if rim:
 			variant.set_shader_parameter("hot_rim_strength", RIM_STRENGTH)
-			if grounded_legs:variant.set_shader_parameter("hot_rim_grounded_legs", true)
+			if is_finite(rim_foot):variant.set_shader_parameter("hot_rim_foot", Vector2(rim_foot,1.))
 		if upright_scenery:
 			variant.set_shader_parameter("hot_upright_scenery", true)
 		if mask != null:
@@ -340,6 +349,15 @@ func apply(item: CanvasItem, elevated: bool, actor: Node, rim_receiver := false,
 		if not dynamic:
 			_variants[key] = variant
 	item.material = variant
+	if actor != null and (native_normal or item is AnimatedSprite2D) and (
+			actor.scene_file_path == SWORDSMAN_SCENE or actor.name == &"Swordman_OverworldChar"):
+		var path := texture.resource_path if texture != null else "<no frame>"
+		var bound := variant.get_shader_parameter(&"hot_material_mask") as Texture2D
+		var report := [item.name, path, native_normal, variant.shader.code.contains("#define HOT_ACTOR_MATERIAL"),
+			bound.get_size() if bound != null else Vector2.ZERO, actor_stride]
+		if not _reported_swordsman_surfaces.has(report):
+			_reported_swordsman_surfaces[report] = true
+			print("HOT_SWORDSMAN_SURFACE node/atlas/normal/define/mask_size/stride ", report)
 	if missing_parent_material:
 		# Some native wall sprites request inheritance under a plain Node.
 		_unparented_normals[item.get_instance_id()] = [item, material, variant]
@@ -778,7 +796,7 @@ func _sprite_texture(item: CanvasItem) -> Texture2D:
 		var native_frames := item.get_meta(&"hot_unbaked_frames", item.sprite_frames) as SpriteFrames
 		if item.frame < native_frames.get_frame_count(item.animation):
 			texture = native_frames.get_frame_texture(item.animation, item.frame)
-	if texture is AtlasTexture:
+	while texture is AtlasTexture:
 		texture = texture.atlas
 	return texture
 
@@ -847,6 +865,7 @@ func _make_shader(original: Shader, contact: bool, normal_mapped: bool, material
 	# Preserve the native vertex and fragment body, then sample the shared light at its final coordinates.
 	var insert := modes.get_end() if modes != null else source.find(";") + 1
 	var snippets := _snippet + ("\n" + _contact_snippet if contact else "")
+	if camp_sky:snippets = "#define HOT_CAMP_GI\n" + snippets
 	if ground:snippets += "\n" + _ground_snippet
 	if floor_tile != Vector2i.ZERO:
 		snippets += """

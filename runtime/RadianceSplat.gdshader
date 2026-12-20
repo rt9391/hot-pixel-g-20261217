@@ -2,6 +2,8 @@ shader_type canvas_item;
 render_mode unshaded, blend_premul_alpha;
 
 uniform sampler2D walls : filter_nearest, repeat_disable;
+uniform bool player_fill = false;
+uniform bool fire_glow = false;
 varying vec4 splat;
 varying vec2 source_center;
 
@@ -70,7 +72,10 @@ void fragment() {
 				}
 			}
 		}
-		// The surrounding emission contributes light without hiding the bright center.
-		COLOR = vec4(splat.rgb * mix(skirt * 0.40, 1.0, core), core);
+		// Alpha is occlusion in both the raster blend and the cascade trace.
+		// Only geometry may stop a ray; the lamp itself is additive.
+		float profile = (player_fill || fire_glow) ? 0.358 * mix(skirt * 0.40, 1.0, core)
+			: mix(skirt, 1.22, core);
+		COLOR = vec4(splat.rgb * profile, 0.0);
 	}
 }

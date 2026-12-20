@@ -24,6 +24,8 @@ class LightingKeys extends Node:
 				get_viewport().set_input_as_handled()
 
 var _active: Node
+var _snapshots_enabled := false
+var _snapshot: Node
 
 
 func _initialize() -> void:
@@ -36,7 +38,8 @@ func _run() -> void:
 	for argument in arguments:
 		if argument.begins_with(PACK_HASH_ARG):
 			fingerprint = argument.trim_prefix(PACK_HASH_ARG)
-			break
+		elif argument.begins_with("--hot-snapshot-dir="):
+			_snapshots_enabled = true
 	if RegEx.create_from_string("^[0-9a-f]{64}$").search(fingerprint) == null:
 		_fail("Start the lighting mod through Start-Mod.cmd so the game pack can be checked.")
 		return
@@ -127,8 +130,35 @@ func _attach(world: Node2D) -> void:
 	keys.lighting = lighting
 	root.add_child(keys)
 	lighting.tree_exiting.connect(keys.queue_free)
+	if _snapshots_enabled and not _install_snapshot(lighting):
+		print("HOT_GI_SNAPSHOT_HOOK failed dir=", get_script().resource_path)
 	print("HOT_GI_MODE ", ["native", "direct", "direct_and_bounce", "radiance_cascades"][lighting.mode],
 		" world=", world.scene_file_path)
+
+
+func _install_snapshot(lighting: Node) -> bool:
+	# load() on an absolute script path outside res:// returns null here; compile the source by hand instead.
+	var lighting_script: Script = LIGHTS
+	var base := lighting_script.resource_path.get_base_dir().get_base_dir()
+	var gi_path := base.path_join("runtime_snapshot/GiSnapshot.gd")
+	if not FileAccess.file_exists(gi_path):
+		return false
+	var gi_script := GDScript.new()
+	gi_script.source_code = FileAccess.get_file_as_string(gi_path)
+	if gi_script.reload() != OK:
+		return false
+	if is_instance_valid(_snapshot):
+		# Detach before freeing so the new node can keep the exact name "GiSnapshot".
+		if _snapshot.get_parent() != null:
+			_snapshot.get_parent().remove_child(_snapshot)
+		_snapshot.queue_free()
+		_snapshot = null
+	_snapshot = gi_script.new()
+	_snapshot.set("lighting", lighting)
+	_snapshot.name = "GiSnapshot"
+	root.add_child(_snapshot)
+	lighting.tree_exiting.connect(_snapshot.queue_free)
+	return true
 
 
 func _watch_camp(camp: Node2D) -> void:
